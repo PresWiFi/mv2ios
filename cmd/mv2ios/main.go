@@ -28,6 +28,7 @@ const usage = `mv2ios moves your Android message history, including RCS and grou
 into the Messages app on an iPhone.
 
 Run "mv2ios" with no step, or "mv2ios gui", to use it from a window instead.
+Add "-listen 0.0.0.0:8080" to gui to open it from other computers on your network.
 
 Steps, in order:
 
@@ -68,7 +69,7 @@ func main() {
 	}
 	if len(os.Args) < 2 {
 		// Started by double-clicking, most likely: open the window.
-		if err := runGUI(ctx); err != nil {
+		if err := runGUI(ctx, nil); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
 		}
@@ -92,7 +93,7 @@ func main() {
 	case "undo":
 		err = undo(args)
 	case "gui":
-		err = runGUI(ctx)
+		err = runGUI(ctx, args)
 	case "version", "-version", "--version":
 		fmt.Println("mv2ios", version)
 	case "help", "-h", "--help":
@@ -512,6 +513,9 @@ func undo(args []string) error {
 	return nil
 }
 
-func runGUI(ctx context.Context) error {
-	return gui.Run(ctx, gui.Config{Version: version, SessionPath: sessionPath(), UndoRoot: undoRoot()})
+func runGUI(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("gui", flag.ExitOnError)
+	listen := fs.String("listen", "127.0.0.1:0", "address and port to serve the page on; use 0.0.0.0:8080 to open it from other computers on your network")
+	fs.Parse(args)
+	return gui.Run(ctx, gui.Config{Version: version, SessionPath: sessionPath(), UndoRoot: undoRoot(), Listen: *listen})
 }

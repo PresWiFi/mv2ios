@@ -32,6 +32,7 @@ mv2ios verify               # after restoring, back up again and check every mes
 mv2ios undo                 # put the backup back as it was
 mv2ios unpair               # remove this computer from the Android phone
 mv2ios gui                  # open the browser page (same as running with no step)
+mv2ios gui -listen 0.0.0.0:8080   # also serve the page to other computers on your network
 ```
 
 `pair` uses a temporary Chrome/Edge/Brave profile to get the Google sign-in, stored locally until `unpair`. If that fails, use `pair -paste`.
@@ -77,6 +78,8 @@ go test ./...
 
 Set `MV2IOS_DEBUG=1` to see the Google Messages protocol log.
 Set `MV2IOS_NO_BROWSER=1` to stop `gui` from opening a browser by itself.
+
+`gui -listen 0.0.0.0:8080` serves the page on your network; it prints an address with a secret for each network interface. Anyone with that address can use mv2ios on the computer, so use it only on a network you trust. "Sign in with Google" opens a browser on the computer running mv2ios; from another computer use the QR code or paste option instead.
 
 Push a tag like `v0.1.0`; GitHub Actions attaches macOS and Linux binaries to a draft release.
 

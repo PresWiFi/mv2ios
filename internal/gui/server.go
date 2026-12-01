@@ -1,6 +1,7 @@
 // Package gui serves a small web page on this computer that walks through
-// pair, export and inject without the command line. The page is only
-// reachable from this computer and only with the secret in its address.
+// pair, export and inject without the command line. By default the page is
+// only reachable from this computer; Config.Listen can open it to the local
+// network. Either way it needs the secret in its address.
 package gui
 
 import (
@@ -40,6 +41,10 @@ type Config struct {
 	Version     string
 	SessionPath string
 	UndoRoot    string
+	// Listen is the address to serve on. Empty means 127.0.0.1 on a random
+	// port. A non-loopback address such as 0.0.0.0:8080 lets other computers
+	// on the network open the page.
+	Listen string
 }
 
 // event is one message pushed to the page.
@@ -69,12 +74,40 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	s := &server{cfg: cfg, token: hex.EncodeToString(secret), subs: map[chan event]struct{}{}}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	listen := cfg.Listen
+	if listen == "" {
+		listen = "127.0.0.1:0"
+	}
+	ln, err := net.Listen("tcp", listen)
 	if err != nil {
 		return err
 	}
-	addr := ln.Addr().String()
+	tcp := ln.Addr().(*net.TCPAddr)
+	port := fmt.Sprint(tcp.Port)
+
+	// The address the browser on this computer opens.
+	localIP := tcp.IP
+	if localIP.IsUnspecified() {
+		localIP = net.IPv4(127, 0, 0, 1)
+	}
+	addr := net.JoinHostPort(localIP.String(), port)
 	url := fmt.Sprintf("http://%s/?t=%s", addr, s.token)
+
+	hosts := map[string]bool{addr: true}
+	var lanURLs []string
+	if !tcp.IP.IsLoopback() {
+		for _, ip := range lanIPs(tcp.IP) {
+			h := net.JoinHostPort(ip, port)
+			hosts[h] = true
+			lanURLs = append(lanURLs, fmt.Sprintf("http://%s/?t=%s", h, s.token))
+		}
+		if name, err := os.Hostname(); err == nil && name != "" {
+			name = strings.ToLower(strings.TrimSuffix(name, ".local"))
+			hosts[net.JoinHostPort(name, port)] = true
+			hosts[net.JoinHostPort(name+".local", port)] = true
+		}
+		hosts[net.JoinHostPort("localhost", port)] = true
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.index)
@@ -88,7 +121,7 @@ func Run(ctx context.Context, cfg Config) error {
 	mux.HandleFunc("POST /api/unpair", s.unpair)
 	mux.HandleFunc("POST /api/cancel", s.cancelJob)
 
-	srv := &http.Server{Handler: s.guard(addr, mux), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: s.guard(hosts, mux), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		s.mu.Lock()
@@ -103,6 +136,13 @@ func Run(ctx context.Context, cfg Config) error {
 
 	fmt.Println("mv2ios is open in your web browser. If it did not open, go to:")
 	fmt.Println(" ", url)
+	if len(lanURLs) > 0 {
+		fmt.Println("From another computer on your network, go to one of:")
+		for _, u := range lanURLs {
+			fmt.Println(" ", u)
+		}
+		fmt.Println("Anyone with this address can use mv2ios on this computer. Only share it on a network you trust.")
+	}
 	fmt.Println("Keep this window open while you use mv2ios. Close it (or press Ctrl+C) to quit.")
 	if os.Getenv("MV2IOS_NO_BROWSER") != "" {
 		// Leave it to the user.
@@ -116,11 +156,11 @@ func Run(ctx context.Context, cfg Config) error {
 }
 
 // guard refuses requests that do not come from the page this process opened:
-// the Host must be our own address (no DNS rebinding), and the secret must be
-// in the address or the cookie the page was given.
-func (s *server) guard(addr string, next http.Handler) http.Handler {
+// the Host must be one of our own addresses (no DNS rebinding), and the secret
+// must be in the address or the cookie the page was given.
+func (s *server) guard(hosts map[string]bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != addr {
+		if !hosts[strings.ToLower(r.Host)] {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -133,7 +173,7 @@ func (s *server) guard(addr string, next http.Handler) http.Handler {
 			return
 		}
 		// Browsers send Origin on cross-site POSTs; refuse any that is not ours.
-		if o := r.Header.Get("Origin"); o != "" && o != "http://"+addr {
+		if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, "http://"+r.Host) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -141,6 +181,31 @@ func (s *server) guard(addr string, next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// lanIPs lists the addresses other computers can reach us on: ip itself, or
+// every non-loopback interface address when ip is 0.0.0.0 or ::.
+func lanIPs(ip net.IP) []string {
+	if !ip.IsUnspecified() {
+		return []string{ip.String()}
+	}
+	ifaces, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, a := range ifaces {
+		n, ok := a.(*net.IPNet)
+		if !ok || n.IP.IsLoopback() || n.IP.IsLinkLocalUnicast() {
+			continue
+		}
+		// A server on 0.0.0.0 only takes IPv4; on :: it takes both.
+		if n.IP.To4() == nil && ip.To4() != nil {
+			continue
+		}
+		out = append(out, n.IP.String())
+	}
+	return out
 }
 
 func (s *server) index(w http.ResponseWriter, r *http.Request) {
