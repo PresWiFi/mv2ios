@@ -1,10 +1,13 @@
 package iosbackup
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"time"
 
 	"howett.net/plist"
@@ -187,4 +190,50 @@ func (m *manifest) updateFile(domain, relativePath string, size int64, digest []
 	}
 	_, err = m.tx.Exec(`UPDATE Files SET file = ? WHERE fileID = ?`, blob, id)
 	return err
+}
+
+// referenced returns a value the record points to by index.
+func (m *mbFile) referenced(key string) []byte {
+	uid, ok := m.fields[key].(plist.UID)
+	if !ok || int(uid) >= len(m.objects) {
+		return nil
+	}
+	v := m.objects[uid]
+	if wrapper, ok := v.(map[string]any); ok {
+		v = wrapper["NS.data"]
+	}
+	data, _ := v.([]byte)
+	return data
+}
+
+// checkManifestFile says what is wrong with the manifest's record of a file,
+// or nothing. A restore relies on the size and digest matching the contents.
+func checkManifestFile(db *sql.DB, backupDir, domain, relativePath string) (string, error) {
+	id := fileID(domain, relativePath)
+	var blob []byte
+	err := db.QueryRow(`SELECT file FROM Files WHERE fileID = ?`, id).Scan(&blob)
+	if errors.Is(err, sql.ErrNoRows) {
+		return relativePath + ": not listed in Manifest.db", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	digest, size, err := sha1File(filepath.Join(backupDir, storedPath(id)))
+	if errors.Is(err, os.ErrNotExist) {
+		return relativePath + ": listed in Manifest.db but the file is not there", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	rec, err := parseMBFile(blob)
+	if err != nil {
+		return relativePath + ": unreadable record in Manifest.db", nil
+	}
+	if recorded, ok := rec.fields["Size"].(uint64); !ok || recorded != uint64(size) {
+		return fmt.Sprintf("%s: Manifest.db records %v bytes, the file has %d", relativePath, rec.fields["Size"], size), nil
+	}
+	if want := rec.referenced("Digest"); want != nil && !bytes.Equal(want, digest) {
+		return relativePath + ": contents do not match the digest in Manifest.db", nil
+	}
+	return "", nil
 }

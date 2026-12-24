@@ -59,6 +59,9 @@ type VerifyResult struct {
 	Totals        ConvReport
 	// SelfAddresses are the addresses treated as the owner besides the main number.
 	SelfAddresses []string
+	// ManifestProblems are files whose record in Manifest.db is missing or
+	// does not match what is in the backup.
+	ManifestProblems []string
 }
 
 type VerifyOptions struct {
@@ -109,7 +112,47 @@ func Verify(backupDir, archiveDir string, opts VerifyOptions) (VerifyResult, err
 
 	ppl := identify(convs, opts.SelfAddresses)
 	out.SelfAddresses = ppl.detected
+	manifestCopy := filepath.Join(work, "Manifest.db")
+	if err := copyFile(filepath.Join(backupDir, "Manifest.db"), manifestCopy); err != nil {
+		return out, fmt.Errorf("read backup manifest: %w", err)
+	}
+	manifestDB, err := openSQLite(manifestCopy)
+	if err != nil {
+		return out, err
+	}
+	defer manifestDB.Close()
+	check := func(domain, relativePath string) error {
+		problem, err := checkManifestFile(manifestDB, backupDir, domain, relativePath)
+		if problem != "" {
+			out.ManifestProblems = append(out.ManifestProblems, problem)
+		}
+		if err != nil {
+			return fmt.Errorf("check backup manifest: %w", err)
+		}
+		return nil
+	}
+	if err := check(smsDomain, smsRelativePath); err != nil {
+		return out, err
+	}
 	for _, conv := range convs {
+		// The attachments mv2ios added for this conversation.
+		for _, msg := range conv.Messages {
+			stored, ok, err := sms.storedMessage(derivedGUID("message", msg.ID))
+			if err != nil {
+				return out, err
+			}
+			if !ok {
+				continue
+			}
+			for _, name := range stored.attachments {
+				if !attachmentInBackup(backupDir, name) {
+					continue // counted as a missing attachment
+				}
+				if err := check(mediaDomain, strings.TrimPrefix(name, "~/")); err != nil {
+					return out, err
+				}
+			}
+		}
 		r, err := verifyConversation(sms, backupDir, archiveDir, ppl, conv)
 		if err != nil {
 			return out, fmt.Errorf("%s: %w", conv.Name, err)
