@@ -152,16 +152,25 @@ func HasPreviews(dir, id string) bool {
 	return false
 }
 
+// ConversationFiles lists the saved conversations in name order. It does not
+// use filepath.Glob, which misreads folder names containing "[".
+func ConversationFiles(dir string) []string {
+	entries, _ := os.ReadDir(filepath.Join(dir, "conversations"))
+	var paths []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			paths = append(paths, filepath.Join(dir, "conversations", e.Name()))
+		}
+	}
+	return paths
+}
+
 // Load reads every conversation in an archive directory.
 func Load(dir string) ([]*Conversation, error) {
-	paths, err := filepath.Glob(filepath.Join(dir, "conversations", "*.json"))
-	if err != nil {
-		return nil, err
-	}
+	paths := ConversationFiles(dir)
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("no conversations found in %s", dir)
 	}
-	sort.Strings(paths)
 	out := make([]*Conversation, 0, len(paths))
 	for _, p := range paths {
 		data, err := os.ReadFile(p)

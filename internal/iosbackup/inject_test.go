@@ -285,7 +285,7 @@ func TestInjectAndUndo(t *testing.T) {
 		t.Errorf("repair run = %+v, want 1 repaired and 4 duplicates", repair)
 	}
 
-	latest, err := LatestUndo(undoRoot, filepath.Base(backup))
+	latest, err := LatestUndo(undoRoot, backup)
 	if err != nil || latest != res.UndoDir {
 		t.Fatalf("LatestUndo = %q, %v; want %q", latest, err, res.UndoDir)
 	}

@@ -64,6 +64,9 @@ func logf(format string, args ...any) {
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	// The first Ctrl+C asks the step to stop; a second one quits outright, for
+	// prompts and steps that cannot be interrupted.
+	context.AfterFunc(ctx, stop)
 	if runtime.GOOS == "windows" {
 		fmt.Fprintln(os.Stderr, windowsNotice)
 	}
@@ -83,9 +86,9 @@ func main() {
 	case "export":
 		err = export(ctx, args)
 	case "unpair":
-		err = unpair(ctx)
+		err = unpair(ctx, args)
 	case "backups":
-		err = backups()
+		err = backups(args)
 	case "inject":
 		err = inject(args)
 	case "verify":
@@ -108,12 +111,24 @@ func main() {
 	}
 }
 
+// parseFlags parses a step's options and refuses anything left over, which
+// would otherwise be ignored along with every option after it.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	fs.Parse(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q; run \"mv2ios %s -h\" for the options", fs.Arg(0), fs.Name())
+	}
+	return nil
+}
+
 func pair(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("pair", flag.ExitOnError)
 	qr := fs.Bool("qr", false, "pair by scanning a QR code instead of through your Google account")
 	cookieFile := fs.String("cookies", "", "read the Google sign-in cookies from this file instead of opening a browser")
 	paste := fs.Bool("paste", false, "paste the Google sign-in cookies instead of opening a browser")
-	fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 
 	var err error
 	if *qr {
@@ -150,19 +165,34 @@ Close the private window after copying, WITHOUT signing out.
 Paste what you copied here, then press Enter on an empty line:
 `
 
-func pastedCookies() (map[string]string, error) {
+func pastedCookies(ctx context.Context) (map[string]string, error) {
 	fmt.Printf(pasteHelp, gmessages.CookieURL)
-	// A cURL command spans several lines, so read until a blank one.
-	var text []byte
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 0, 1<<20), 1<<20)
-	for scanner.Scan() && strings.TrimSpace(scanner.Text()) != "" {
-		text = append(append(text, scanner.Bytes()...), '\n')
+	defer unlimitedLineInput()()
+	// Read on the side, so that Ctrl+C is noticed while waiting for input.
+	type input struct {
+		text []byte
+		err  error
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
+	read := make(chan input, 1)
+	go func() {
+		// A cURL command spans several lines, so read until a blank one.
+		var text []byte
+		scanner := bufio.NewScanner(os.Stdin)
+		scanner.Buffer(make([]byte, 0, 1<<20), 1<<20)
+		for scanner.Scan() && strings.TrimSpace(scanner.Text()) != "" {
+			text = append(append(text, scanner.Bytes()...), '\n')
+		}
+		read <- input{text, scanner.Err()}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case in := <-read:
+		if in.err != nil {
+			return nil, in.err
+		}
+		return gmessages.ParseCookies(string(in.text))
 	}
-	return gmessages.ParseCookies(string(text))
 }
 
 func pairGoogle(ctx context.Context, cookieFile string, paste bool) error {
@@ -178,14 +208,14 @@ func pairGoogle(ctx context.Context, cookieFile string, paste bool) error {
 			cookies, err = gmessages.ParseCookies(string(text))
 		}
 	case paste:
-		cookies, err = pastedCookies()
+		cookies, err = pastedCookies(ctx)
 	default:
 		fmt.Println("A browser window is opening. Sign in with the Google account used by")
 		fmt.Println("Google Messages on the phone. When the Google Messages page has loaded,")
 		fmt.Println("CLOSE THE WINDOW to continue.")
 		if cookies, err = gmessages.BrowserCookies(ctx); err != nil && ctx.Err() == nil {
 			fmt.Printf("\nThe browser sign-in did not work (%v).\nFalling back to copying the sign-in by hand.\n", err)
-			cookies, err = pastedCookies()
+			cookies, err = pastedCookies(ctx)
 		}
 	}
 	if err != nil {
@@ -204,7 +234,9 @@ func export(ctx context.Context, args []string) error {
 	listOnly := fs.Bool("list-only", false, "only fetch the conversation list, then stop")
 	parallel := fs.Int("parallel", 3, "how many conversations to export at the same time")
 	retryPreviews := fs.Bool("retry-previews", false, "export again the saved conversations that have photos saved only as previews")
-	fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 
 	fmt.Println("Connecting. Keep the Android phone unlocked and online until this finishes.")
 	client, err := gmessages.Open(ctx, sessionPath())
@@ -248,19 +280,21 @@ func export(ctx context.Context, args []string) error {
 	return err
 }
 
-func unpair(ctx context.Context) error {
-	client, err := gmessages.Open(ctx, sessionPath())
-	if err != nil {
+func unpair(ctx context.Context, args []string) error {
+	if err := parseFlags(flag.NewFlagSet("unpair", flag.ExitOnError), args); err != nil {
 		return err
 	}
-	if err := client.Unpair(ctx); err != nil {
+	if err := gmessages.Unpair(ctx, sessionPath(), logf); err != nil {
 		return err
 	}
 	fmt.Println("Unpaired.")
 	return nil
 }
 
-func backups() error {
+func backups(args []string) error {
+	if err := parseFlags(flag.NewFlagSet("backups", flag.ExitOnError), args); err != nil {
+		return err
+	}
 	dirs := iosbackup.DefaultDirs()
 	list := iosbackup.List(dirs)
 	if len(list) == 0 {
@@ -299,7 +333,9 @@ func inject(args []string) error {
 	me := fs.String("me", "", meHelp)
 	noAttachments := fs.Bool("no-attachments", false, "leave out pictures, videos and other attachments")
 	limit := fs.Int("limit", 0, "import at most this many conversations (0 means all)")
-	fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 
 	dir, err := pickBackup(*backup)
 	if err != nil {
@@ -375,7 +411,9 @@ func verify(args []string) error {
 	me := fs.String("me", "", meHelp)
 	all := fs.Bool("all", false, "list every conversation, not only the ones with problems")
 	csvPath := fs.String("csv", "", "also write a row per conversation to this CSV file")
-	fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 
 	dir, err := pickBackup(*backup)
 	if err != nil {
@@ -496,13 +534,15 @@ func writeVerifyCSV(path string, res iosbackup.VerifyResult) error {
 func undo(args []string) error {
 	fs := flag.NewFlagSet("undo", flag.ExitOnError)
 	backup := fs.String("backup", "", "iPhone backup folder (default: the only backup on this computer)")
-	fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 
 	dir, err := pickBackup(*backup)
 	if err != nil {
 		return err
 	}
-	latest, err := iosbackup.LatestUndo(undoRoot(), filepath.Base(dir))
+	latest, err := iosbackup.LatestUndo(undoRoot(), dir)
 	if err != nil {
 		return err
 	}
@@ -516,6 +556,8 @@ func undo(args []string) error {
 func runGUI(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("gui", flag.ExitOnError)
 	listen := fs.String("listen", "127.0.0.1:0", "address and port to serve the page on; use 0.0.0.0:8080 to open it from other computers on your network")
-	fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 	return gui.Run(ctx, gui.Config{Version: version, SessionPath: sessionPath(), UndoRoot: undoRoot(), Listen: *listen})
 }

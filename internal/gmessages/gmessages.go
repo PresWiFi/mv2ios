@@ -115,6 +115,7 @@ func Pair(ctx context.Context, sessionPath string, showQR func(qr string)) error
 // Client is a connected, paired session.
 type Client struct {
 	cli         *libgm.Client
+	api         phone // cli, or a stand-in in tests
 	sessionPath string
 	fatal       chan error
 
@@ -124,6 +125,15 @@ type Client struct {
 	updates    map[string]*gmproto.Message
 	updated    chan struct{}
 	lastUpdate time.Time
+}
+
+// phone is what an export asks of the paired phone.
+type phone interface {
+	ListConversations(context.Context, *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error)
+	GetConversation(context.Context, string) (*gmproto.Conversation, error)
+	FetchMessages(context.Context, string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
+	GetFullSizeImage(context.Context, string, string) (*gmproto.GetFullSizeImageResponse, error)
+	DownloadMedia(string, []byte) (io.ReadCloser, error)
 }
 
 // Open connects using the session stored by Pair.
@@ -146,6 +156,7 @@ func Open(ctx context.Context, sessionPath string) (*Client, error) {
 		updates:     map[string]*gmproto.Message{},
 		updated:     make(chan struct{}),
 	}
+	c.api = c.cli
 	c.cli.SetEventHandler(c.handleEvent)
 	// The timer goes around the call, not on ctx: libgm keeps using ctx for
 	// the whole connection, so a deadline on it would end the export.
@@ -217,6 +228,26 @@ func (c *Client) Unpair(ctx context.Context) error {
 	return err
 }
 
+// Unpair removes this computer from the phone and deletes the saved sign-in.
+// If Google cannot be reached or no longer accepts the sign-in, the local copy
+// is still deleted so nothing is left behind.
+func Unpair(ctx context.Context, sessionPath string, logf func(string, ...any)) error {
+	client, err := Open(ctx, sessionPath)
+	if err == nil {
+		// No Close: it would save the session that Unpair just deleted.
+		return client.Unpair(ctx)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if _, statErr := os.Stat(sessionPath); statErr != nil {
+		return err
+	}
+	logf("Could not reach the phone (%v); removing the sign-in from this computer only.", err)
+	logf("Also remove this computer in Google Messages on the phone, under Device pairing.")
+	return os.Remove(sessionPath)
+}
+
 // retry covers the phone briefly dropping off the network mid-export.
 // Each attempt can take a minute when the phone is silent, so failures are
 // reported as they happen rather than only at the end.
@@ -268,7 +299,7 @@ const listTimeout = 15 * time.Second
 func (c *Client) listQuick(ctx context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
 	quick, cancel := context.WithTimeout(ctx, listTimeout)
 	defer cancel()
-	resp, err := c.cli.ListConversations(quick, req)
+	resp, err := c.api.ListConversations(quick, req)
 	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 		return nil, fmt.Errorf("%w in %s", libgm.ErrPhoneNotResponding, listTimeout)
 	}
@@ -368,7 +399,7 @@ func (c *Client) listConversations(ctx context.Context, logf func(string, ...any
 			var err error
 			if cursor == nil && folder == gmproto.ListConversationsRequest_INBOX {
 				resp, err = retry(ctx, logf, maxAttempts, func() (*gmproto.ListConversationsResponse, error) {
-					return c.cli.ListConversations(ctx, &gmproto.ListConversationsRequest{Count: count, Folder: folder})
+					return c.api.ListConversations(ctx, &gmproto.ListConversationsRequest{Count: count, Folder: folder})
 				})
 			} else {
 				resp, err = c.listQuick(ctx, &gmproto.ListConversationsRequest{Count: count, Folder: folder, Cursor: cursor})
@@ -443,7 +474,7 @@ func (c *Client) fetchAllMessages(ctx context.Context, logf func(string, ...any)
 			attempts = 2
 		}
 		resp, err := retry(ctx, logf, attempts, func() (*gmproto.ListMessagesResponse, error) {
-			return c.cli.FetchMessages(ctx, convID, messagePage, cursor)
+			return c.api.FetchMessages(ctx, convID, messagePage, cursor)
 		})
 		if cursor != nil && isUnanswered(err) {
 			return out, true, nil
@@ -519,9 +550,9 @@ func mediaInfo(m *gmproto.MediaContent) (mimeType, ext string) {
 func (c *Client) openMedia(m *gmproto.MediaContent) (io.ReadCloser, error) {
 	switch {
 	case m.GetMediaID() != "":
-		return c.cli.DownloadMedia(m.GetMediaID(), m.GetDecryptionKey())
+		return c.api.DownloadMedia(m.GetMediaID(), m.GetDecryptionKey())
 	case m.GetThumbnailMediaID() != "":
-		return c.cli.DownloadMedia(m.GetThumbnailMediaID(), m.GetThumbnailDecryptionKey())
+		return c.api.DownloadMedia(m.GetThumbnailMediaID(), m.GetThumbnailDecryptionKey())
 	case len(m.GetMediaData()) > 0:
 		return io.NopCloser(strings.NewReader(string(m.GetMediaData()))), nil
 	}
@@ -539,7 +570,7 @@ func (c *Client) requestOriginals(ctx context.Context, messages []*gmproto.Messa
 			if media == nil || media.GetMediaID() != "" || part.GetActionMessageID() == "" {
 				continue
 			}
-			if _, err := c.cli.GetFullSizeImage(ctx, m.GetMessageID(), part.GetActionMessageID()); err != nil {
+			if _, err := c.api.GetFullSizeImage(ctx, m.GetMessageID(), part.GetActionMessageID()); err != nil {
 				// Stop asking once the phone has clearly stopped listening;
 				// the previews are still saved.
 				if failures++; failures >= 3 || ctx.Err() != nil {
@@ -881,7 +912,7 @@ func (s *Stats) add(o Stats) {
 func (c *Client) exportConversation(ctx context.Context, dir string, raw *gmproto.Conversation, label string, logf func(string, ...any), stats *Stats) error {
 	id := raw.GetConversationID()
 	if len(raw.GetParticipants()) == 0 {
-		if full, err := c.cli.GetConversation(ctx, id); err == nil && full != nil {
+		if full, err := c.api.GetConversation(ctx, id); err == nil && full != nil {
 			raw = full
 		}
 	}

@@ -25,6 +25,7 @@ import (
 
 	"rsc.io/qr"
 
+	"github.com/preswifi/mv2ios/internal/archive"
 	"github.com/preswifi/mv2ios/internal/gmessages"
 	"github.com/preswifi/mv2ios/internal/iosbackup"
 )
@@ -63,6 +64,7 @@ type server struct {
 	job     string // name of the running job, empty when idle
 	cancel  context.CancelFunc
 	history []event
+	running sync.WaitGroup
 	subs    map[chan event]struct{}
 }
 
@@ -108,6 +110,12 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		hosts[net.JoinHostPort("localhost", port)] = true
 	}
+	// Browsers leave the default port out of the Host header.
+	if port == "80" {
+		for h := range hosts {
+			hosts[strings.TrimSuffix(h, ":80")] = true
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.index)
@@ -121,7 +129,9 @@ func Run(ctx context.Context, cfg Config) error {
 	mux.HandleFunc("POST /api/unpair", s.unpair)
 	mux.HandleFunc("POST /api/cancel", s.cancelJob)
 
-	srv := &http.Server{Handler: s.guard(hosts, mux), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: s.guard(hosts, mux), ReadHeaderTimeout: 10 * time.Second,
+		// Ends the open event streams on quit.
+		BaseContext: func(net.Listener) context.Context { return ctx }}
 	go func() {
 		<-ctx.Done()
 		s.mu.Lock()
@@ -152,6 +162,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	// Do not exit while a step is still writing to a backup.
+	s.running.Wait()
 	return nil
 }
 
@@ -165,7 +177,7 @@ func (s *server) guard(hosts map[string]bool, next http.Handler) http.Handler {
 			return
 		}
 		got := r.URL.Query().Get("t")
-		if c, err := r.Cookie("mv2ios"); err == nil && got == "" {
+		if c, err := r.Cookie(cookieName(r)); err == nil && got == "" {
 			got = c.Value
 		}
 		if subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
@@ -181,6 +193,13 @@ func (s *server) guard(hosts map[string]bool, next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// cookieName includes the port, because browsers share cookies between ports
+// and a second mv2ios would otherwise sign the first one's page out.
+func cookieName(r *http.Request) string {
+	_, port, _ := net.SplitHostPort(r.Host)
+	return "mv2ios" + port
 }
 
 // lanIPs lists the addresses other computers can reach us on: ip itself, or
@@ -209,7 +228,7 @@ func lanIPs(ip net.IP) []string {
 }
 
 func (s *server) index(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{Name: "mv2ios", Value: s.token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	http.SetCookie(w, &http.Cookie{Name: cookieName(r), Value: s.token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'")
 	w.Write(indexHTML)
@@ -222,6 +241,11 @@ func (s *server) broadcast(ev event) {
 	if s.job != "" {
 		ev.Job = s.job
 	}
+	s.publish(ev)
+}
+
+// publish is broadcast with s.mu already held.
+func (s *server) publish(ev event) {
 	s.history = append(s.history, ev)
 	if len(s.history) > 2000 {
 		s.history = s.history[len(s.history)-1000:]
@@ -230,6 +254,18 @@ func (s *server) broadcast(ev event) {
 		select {
 		case ch <- ev:
 		default: // a stalled page misses lines rather than stalling the job
+			if ev.Kind == "log" {
+				continue
+			}
+			// It must still learn that the step ended: make room.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- ev:
+			default:
+			}
 		}
 	}
 }
@@ -290,22 +326,26 @@ func (s *server) start(w http.ResponseWriter, name string, fn func(ctx context.C
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.job, s.cancel, s.history = name, cancel, nil
+	s.running.Add(1)
 	s.mu.Unlock()
 
 	go func() {
+		defer s.running.Done()
 		result, err := fn(ctx)
 		cancel()
+		end := event{Kind: "done", Job: name, Data: result}
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				err = errors.New("stopped")
 			}
-			s.broadcast(event{Kind: "error", Text: err.Error()})
-		} else {
-			s.broadcast(event{Kind: "done", Data: result})
+			end = event{Kind: "error", Job: name, Text: err.Error()}
 		}
+		// Free the slot before the page hears the step ended, or the state it
+		// then fetches can still say the step is running.
 		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.job, s.cancel = "", nil
-		s.mu.Unlock()
+		s.publish(end)
 	}()
 	w.WriteHeader(http.StatusAccepted)
 }
@@ -342,8 +382,7 @@ func defaultArchive() string {
 }
 
 func countConversations(dir string) int {
-	m, _ := filepath.Glob(filepath.Join(dir, "conversations", "*.json"))
-	return len(m)
+	return len(archive.ConversationFiles(dir))
 }
 
 type backupJSON struct {
@@ -364,7 +403,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 	list := iosbackup.List(iosbackup.DefaultDirs())
 	backups := make([]backupJSON, 0, len(list))
 	for _, b := range list {
-		_, undoErr := iosbackup.LatestUndo(s.cfg.UndoRoot, filepath.Base(b.Path))
+		_, undoErr := iosbackup.LatestUndo(s.cfg.UndoRoot, b.Path)
 		backups = append(backups, backupJSON{
 			Path: b.Path, Device: b.DeviceName, IOS: b.ProductVersion,
 			LastBackup: b.LastBackup.Local().Format("2 Jan 2006, 15:04"),
@@ -479,7 +518,12 @@ func (s *server) inject(w http.ResponseWriter, r *http.Request) {
 	}
 	s.start(w, "inject", func(ctx context.Context) (any, error) {
 		s.logf("Backup: %s", req.Backup)
-		return iosbackup.Inject(req.Backup, req.Archive, iosbackup.Options{DryRun: !req.Write, UndoRoot: s.cfg.UndoRoot, Logf: s.logf})
+		res, err := iosbackup.Inject(req.Backup, req.Archive, iosbackup.Options{DryRun: !req.Write, UndoRoot: s.cfg.UndoRoot, Logf: s.logf})
+		// The page needs to know what was checked, not what is selected now.
+		return struct {
+			iosbackup.Result
+			Backup, Archive string
+		}{res, req.Backup, req.Archive}, err
 	})
 }
 
@@ -523,7 +567,7 @@ func (s *server) undo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.start(w, "undo", func(ctx context.Context) (any, error) {
-		latest, err := iosbackup.LatestUndo(s.cfg.UndoRoot, filepath.Base(req.Backup))
+		latest, err := iosbackup.LatestUndo(s.cfg.UndoRoot, req.Backup)
 		if err != nil {
 			return nil, err
 		}
@@ -537,16 +581,6 @@ func (s *server) undo(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) unpair(w http.ResponseWriter, r *http.Request) {
 	s.start(w, "unpair", func(ctx context.Context) (any, error) {
-		client, err := gmessages.Open(ctx, s.cfg.SessionPath)
-		if err != nil {
-			if strings.Contains(err.Error(), "not paired") {
-				return nil, err
-			}
-			// Still delete the local sign-in so nothing is left behind.
-			s.logf("Could not reach the phone (%v); removing the sign-in from this computer only.", err)
-			return nil, os.Remove(s.cfg.SessionPath)
-		}
-		// No Close: it would save the session that Unpair just deleted.
-		return nil, client.Unpair(ctx)
+		return nil, gmessages.Unpair(ctx, s.cfg.SessionPath, s.logf)
 	})
 }

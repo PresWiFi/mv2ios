@@ -1,6 +1,7 @@
 package iosbackup
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -60,6 +62,10 @@ type journal struct {
 	// Replaced files have their original saved next to the journal under the same name.
 	Replaced []string `json:"replaced"`
 	Added    []string `json:"added"`
+	// LastBackup and SMSDigest describe the backup as inject left it, so Undo
+	// can tell when a newer backup has since been made into the same folder.
+	LastBackup time.Time `json:"last_backup,omitempty"`
+	SMSDigest  []byte    `json:"sms_digest,omitempty"`
 }
 
 const journalName = "journal.json"
@@ -154,6 +160,11 @@ func Inject(backupDir, archiveDir string, opts Options) (Result, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	// The undo journal must still make sense from another working directory.
+	backupDir, err := filepath.Abs(backupDir)
+	if err != nil {
+		return res, err
+	}
 	info, err := ReadInfo(backupDir)
 	if err != nil {
 		return res, err
@@ -234,6 +245,17 @@ func Inject(backupDir, archiveDir string, opts Options) (Result, error) {
 		}
 		if opts.Limit > 0 && taken >= opts.Limit {
 			res.OverLimit++
+			continue
+		}
+		// Do not create a chat that would get no messages.
+		if !slices.ContainsFunc(conv.Messages, func(m archive.Message) bool {
+			if m.Text != "" || m.Subject != "" {
+				return true
+			}
+			usable, _ := usableAttachments(archiveDir, m)
+			return !opts.NoAttachments && len(usable) > 0
+		}) {
+			res.SkippedConversations++
 			continue
 		}
 		taken++
@@ -399,8 +421,12 @@ func Inject(backupDir, archiveDir string, opts Options) (Result, error) {
 
 	// Everything below changes the real backup. The originals are saved and
 	// the journal written first, so an interrupted run can still be undone.
-	undoDir := filepath.Join(opts.UndoRoot, fmt.Sprintf("%s-%s", info.UDID, now.Format("20060102-150405")))
-	j := journal{BackupPath: backupDir, Created: now, Replaced: []string{"Manifest.db", filepath.ToSlash(smsStored)}}
+	undoDir, err := newUndoDir(opts.UndoRoot, info.UDID, now)
+	if err != nil {
+		return res, fmt.Errorf("save original files: %w", err)
+	}
+	j := journal{BackupPath: backupDir, Created: now, Replaced: []string{"Manifest.db", filepath.ToSlash(smsStored)},
+		LastBackup: info.LastBackup, SMSDigest: digest}
 	for _, c := range copies {
 		j.Added = append(j.Added, filepath.ToSlash(c.dst))
 	}
@@ -433,6 +459,7 @@ func Inject(backupDir, archiveDir string, opts Options) (Result, error) {
 func replaceFile(src, dst string) error {
 	tmp := dst + ".mv2ios-tmp"
 	if err := copyFile(src, tmp); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
@@ -455,6 +482,10 @@ func Undo(undoDir string) error {
 	if _, err := os.Stat(filepath.Join(j.BackupPath, "Manifest.db")); err != nil {
 		return fmt.Errorf("the backup at %s is no longer there: %w", j.BackupPath, err)
 	}
+	if newerBackup(j) {
+		return fmt.Errorf("a new backup was made into %s after mv2ios changed it; undoing would overwrite it "+
+			"with older files, so nothing was changed. The saved originals are in %s", j.BackupPath, undoDir)
+	}
 	for _, rel := range j.Replaced {
 		if err := replaceFile(filepath.Join(undoDir, filepath.FromSlash(rel)), filepath.Join(j.BackupPath, filepath.FromSlash(rel))); err != nil {
 			return err
@@ -468,12 +499,60 @@ func Undo(undoDir string) error {
 	return os.RemoveAll(undoDir)
 }
 
-// LatestUndo returns the most recent undo folder for a backup, if any.
-func LatestUndo(undoRoot, udid string) (string, error) {
-	matches, _ := filepath.Glob(filepath.Join(undoRoot, udid+"-*"))
-	if len(matches) == 0 {
-		return "", errors.New("nothing to undo for this backup")
+// newerBackup reports whether backup software has written to the folder again
+// since inject did. Both signs are required, so that an untouched or half
+// written import can always be undone.
+func newerBackup(j journal) bool {
+	info, err := ReadInfo(j.BackupPath)
+	if err != nil || j.LastBackup.IsZero() || !info.LastBackup.After(j.LastBackup) {
+		return false
 	}
-	// Folder names end in a timestamp, so the last one sorted is the newest.
-	return matches[len(matches)-1], nil
+	digest, _, err := sha1File(filepath.Join(j.BackupPath, storedPath(fileID(smsDomain, smsRelativePath))))
+	return err == nil && !bytes.Equal(digest, j.SMSDigest)
+}
+
+// newUndoDir creates an empty folder for one run's originals. It never reuses
+// one, which would overwrite them; names sort in the order they were made.
+func newUndoDir(root, udid string, now time.Time) (string, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", err
+	}
+	base := filepath.Join(root, fmt.Sprintf("%s-%s", udid, now.Format("20060102-150405")))
+	dir := base
+	for i := 1; ; i++ {
+		err := os.Mkdir(dir, 0o700)
+		if !errors.Is(err, os.ErrExist) || i > 999 {
+			return dir, err
+		}
+		dir = fmt.Sprintf("%s.%03d", base, i)
+	}
+}
+
+// LatestUndo returns the most recent undo folder for the backup at backupDir.
+func LatestUndo(undoRoot, backupDir string) (string, error) {
+	nothing := errors.New("nothing to undo for this backup")
+	want, err := os.Stat(backupDir)
+	if err != nil {
+		return "", nothing
+	}
+	entries, _ := os.ReadDir(undoRoot)
+	latest, created := "", time.Time{}
+	for _, e := range entries {
+		dir := filepath.Join(undoRoot, e.Name())
+		data, err := os.ReadFile(filepath.Join(dir, journalName))
+		var j journal
+		if err != nil || json.Unmarshal(data, &j) != nil {
+			continue // a run that stopped before changing anything
+		}
+		if got, err := os.Stat(j.BackupPath); err != nil || !os.SameFile(want, got) {
+			continue
+		}
+		if latest == "" || !j.Created.Before(created) {
+			latest, created = dir, j.Created
+		}
+	}
+	if latest == "" {
+		return "", nothing
+	}
+	return latest, nil
 }

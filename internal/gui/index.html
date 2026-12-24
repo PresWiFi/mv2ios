@@ -61,7 +61,7 @@ details.log summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 pre#log { background: var(--log); color: var(--log-text); padding: 12px; border-radius: 8px; max-height: 260px; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; margin: 8px 0 0; }
 footer { color: var(--muted); font-size: 13px; padding-bottom: 32px; }
 footer a { color: inherit; }
-code { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+code { font-family: ui-monospace, Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -253,7 +253,8 @@ function render() {
   $("b-rescan").disabled = busy;
   for (const b of ["b-pair", "b-pair-qr", "b-pair-paste", "b-unpair", "b-paste-go"]) $(b).disabled = busy;
   // Run panel
-  show("b-cancel", busy);
+  // Changes to a backup run to the end; they cannot be stopped partway.
+  show("b-cancel", ["pair", "export", "unpair"].includes(job));
   const titles = { pair: "Linking to your phone…", export: "Downloading messages…", inject: "Working on the backup…", verify: "Checking the backup…", undo: "Undoing…", unpair: "Unlinking…" };
   if (busy) $("run-title").textContent = titles[job] || "Working…";
 }
@@ -294,7 +295,7 @@ function onDone(name, data) {
       checked = "";
     } else {
       html += "<p>Nothing has been changed yet. Click <b>Add to backup</b> to write these messages into the backup. The original files are saved first so you can undo.</p>";
-      checked = selected;
+      checked = data.Archive === $("archive").value.trim() ? data.Backup : "";
     }
     $("inject-result").innerHTML = html;
   }
