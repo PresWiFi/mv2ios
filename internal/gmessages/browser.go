@@ -52,6 +52,53 @@ func findBrowser() (string, error) {
 	return "", errors.New("could not find Chrome, Edge or Brave on this computer")
 }
 
+// CloseBrowserHint tells the user how to end the sign-in browser. On macOS an
+// app usually keeps running after its window is closed.
+func CloseBrowserHint() string {
+	if runtime.GOOS == "darwin" {
+		return "quit the browser (Cmd+Q)"
+	}
+	return "close that window"
+}
+
+// snapName returns the snap a browser command runs, or "". Snaps have a private
+// /tmp, so a profile there is invisible to us and never gets deleted.
+func snapName(browser string) string {
+	name := filepath.Base(browser)
+	if strings.HasPrefix(browser, "/snap/bin/") {
+		return name
+	}
+	if real, err := filepath.EvalSymlinks(browser); err == nil && filepath.Base(real) == "snap" {
+		return name
+	}
+	// Ubuntu's chromium-browser is a script that starts the snap.
+	if f, err := os.Open(browser); err == nil {
+		defer f.Close()
+		head := make([]byte, 4096)
+		n, _ := f.Read(head)
+		if strings.HasPrefix(string(head[:n]), "#!") && strings.Contains(string(head[:n]), "/snap/bin/chromium") {
+			return "chromium"
+		}
+	}
+	return ""
+}
+
+// newProfile makes the throwaway profile folder where the browser can see it.
+func newProfile(browser string) (string, error) {
+	parent := "" // the system temp folder
+	if name := snapName(browser); name != "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		parent = filepath.Join(home, "snap", name, "common")
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			return "", err
+		}
+	}
+	return os.MkdirTemp(parent, "mv2ios-browser-")
+}
+
 type browserCookie struct {
 	Name   string `json:"name"`
 	Value  string `json:"value"`
@@ -215,7 +262,7 @@ func BrowserCookies(ctx context.Context) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	profile, err := os.MkdirTemp("", "mv2ios-browser-")
+	profile, err := newProfile(browser)
 	if err != nil {
 		return nil, err
 	}
@@ -247,8 +294,8 @@ func BrowserCookies(ctx context.Context) (map[string]string, error) {
 		return nil, err
 	}
 	if !hasRequired(cookies) {
-		return nil, errors.New("the window was closed before sign-in finished; " +
-			"close it only once the Google Messages page has loaded")
+		return nil, fmt.Errorf("the browser was closed before sign-in finished; "+
+			"%s only once the Google Messages page has loaded", CloseBrowserHint())
 	}
 	return cookies, nil
 }

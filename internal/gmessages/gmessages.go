@@ -58,14 +58,33 @@ func logger() zerolog.Logger {
 }
 
 func saveSession(sessionPath string, auth *libgm.AuthData) error {
+	// libgm updates the cookies while requests are running.
+	auth.CookiesLock.RLock()
 	data, err := json.Marshal(auth)
+	auth.CookiesLock.RUnlock()
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(sessionPath), 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(sessionPath, data, 0o600)
+	// Replace in one step: a half-written file would lose the sign-in.
+	f, err := os.CreateTemp(filepath.Dir(sessionPath), "session-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name()) // fails once renamed
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), sessionPath)
 }
 
 // Pair links this computer to the phone. showQR is called with the text to
@@ -306,6 +325,30 @@ func (c *Client) listQuick(ctx context.Context, req *gmproto.ListConversationsRe
 	return resp, err
 }
 
+// aliveAttempts is how often a request the phone should answer is sent before
+// concluding that it has stopped answering.
+const aliveAttempts = 3
+
+// listRetry sends a list request again if the phone does not answer.
+func (c *Client) listRetry(ctx context.Context, req *gmproto.ListConversationsRequest) (resp *gmproto.ListConversationsResponse, err error) {
+	for range aliveAttempts {
+		if resp, err = c.listQuick(ctx, req); err == nil || !isUnanswered(err) || ctx.Err() != nil {
+			break
+		}
+	}
+	return resp, err
+}
+
+// stillAnswering re-sends a request the phone has answered before. Silence is
+// only evidence about the list if the phone is still there to be silent.
+func (c *Client) stillAnswering(ctx context.Context, known *gmproto.ListConversationsRequest) error {
+	if _, err := c.listRetry(ctx, known); err != nil {
+		// Not wrapped: callers must not take this for another silent probe.
+		return fmt.Errorf("the phone no longer answers: %v", err)
+	}
+	return nil
+}
+
 // ErrListIncomplete means the phone stopped answering partway through the
 // conversation list. Exporting only part of the list would silently leave
 // conversations behind, so the export stops instead.
@@ -322,13 +365,19 @@ const singleSteps = 25
 // last-activity time of the conversation before the page, so this searches
 // for the latest time that gets an answer. It returns that answer and the
 // time range in which the skipped conversation was last active.
-func (c *Client) skipUnsendable(ctx context.Context, logf func(string, ...any), folder gmproto.ListConversationsRequest_Folder, cursor *gmproto.Cursor) (resp *gmproto.ListConversationsResponse, from, to time.Time, err error) {
+func (c *Client) skipUnsendable(ctx context.Context, logf func(string, ...any), folder gmproto.ListConversationsRequest_Folder, cursor *gmproto.Cursor, known *gmproto.ListConversationsRequest) (resp *gmproto.ListConversationsResponse, from, to time.Time, err error) {
 	probe := func(before int64) (*gmproto.ListConversationsResponse, error) {
-		return c.listQuick(ctx, &gmproto.ListConversationsRequest{
+		r, err := c.listQuick(ctx, &gmproto.ListConversationsRequest{
 			Count:  1,
 			Folder: folder,
 			Cursor: &gmproto.Cursor{LastItemID: cursor.GetLastItemID(), LastItemTimestamp: before},
 		})
+		if err != nil && isUnanswered(err) && ctx.Err() == nil {
+			if aliveErr := c.stillAnswering(ctx, known); aliveErr != nil {
+				return nil, aliveErr
+			}
+		}
+		return r, err
 	}
 	const minute = int64(time.Minute / time.Millisecond)
 	hi := cursor.GetLastItemTimestamp()
@@ -384,6 +433,8 @@ func (c *Client) listConversations(ctx context.Context, logf func(string, ...any
 	var out []*gmproto.Conversation
 	var skipped []Skipped
 	seen := map[string]bool{}
+	// The first request: once answered, it shows later on that the phone is there.
+	known := &gmproto.ListConversationsRequest{Count: conversationPg, Folder: gmproto.ListConversationsRequest_INBOX}
 	for _, folder := range []gmproto.ListConversationsRequest_Folder{
 		gmproto.ListConversationsRequest_INBOX,
 		gmproto.ListConversationsRequest_ARCHIVE,
@@ -401,6 +452,8 @@ func (c *Client) listConversations(ctx context.Context, logf func(string, ...any
 				resp, err = retry(ctx, logf, maxAttempts, func() (*gmproto.ListConversationsResponse, error) {
 					return c.api.ListConversations(ctx, &gmproto.ListConversationsRequest{Count: count, Folder: folder})
 				})
+			} else if cursor == nil {
+				resp, err = c.listRetry(ctx, &gmproto.ListConversationsRequest{Count: count, Folder: folder})
 			} else {
 				resp, err = c.listQuick(ctx, &gmproto.ListConversationsRequest{Count: count, Folder: folder, Cursor: cursor})
 			}
@@ -408,6 +461,9 @@ func (c *Client) listConversations(ctx context.Context, logf func(string, ...any
 				switch {
 				case cursor == nil && folder == gmproto.ListConversationsRequest_ARCHIVE:
 					// The phone does not answer a request with nothing to send.
+					if err := c.stillAnswering(ctx, known); err != nil {
+						return out, skipped, fmt.Errorf("%w (at the archived conversations: %w)", ErrListIncomplete, err)
+					}
 					logf("  No archived conversations.")
 				case cursor == nil:
 					return out, skipped, fmt.Errorf("%w (it did not answer at all)", ErrListIncomplete)
@@ -417,7 +473,7 @@ func (c *Client) listConversations(ctx context.Context, logf func(string, ...any
 					continue
 				default:
 					var from, to time.Time
-					resp, from, to, err = c.skipUnsendable(ctx, logf, folder, cursor)
+					resp, from, to, err = c.skipUnsendable(ctx, logf, folder, cursor, known)
 					if errors.Is(err, errNothingOlder) {
 						logf("  Nothing older than that; this is the end of the %s.", strings.ToLower(folder.String()))
 						resp = nil
@@ -562,12 +618,12 @@ func (c *Client) openMedia(m *gmproto.MediaContent) (io.ReadCloser, error) {
 // requestOriginals asks the phone to upload the full-size file for every
 // attachment it has only sent a preview of. The phone answers each request
 // straight away and pushes the upload later as a message update.
-func (c *Client) requestOriginals(ctx context.Context, messages []*gmproto.Message, progress func(n int)) (requested int) {
+func (c *Client) requestOriginals(ctx context.Context, messages []*gmproto.Message, have func(messageID string, i int) bool, progress func(n int)) (requested int) {
 	failures := 0
 	for _, m := range messages {
-		for _, part := range m.GetMessageInfo() {
+		for i, part := range m.GetMessageInfo() {
 			media := part.GetMediaContent()
-			if media == nil || media.GetMediaID() != "" || part.GetActionMessageID() == "" {
+			if media == nil || media.GetMediaID() != "" || part.GetActionMessageID() == "" || have(m.GetMessageID(), i) {
 				continue
 			}
 			if _, err := c.api.GetFullSizeImage(ctx, m.GetMessageID(), part.GetActionMessageID()); err != nil {
@@ -663,6 +719,12 @@ type mediaRun struct {
 	requested   time.Time
 	done, total int
 	progress    func(done, total int)
+	have        map[string]archive.Attachment // by attachmentKey
+}
+
+// attachmentKey is an attachment's path in the archive without the extension.
+func attachmentKey(convID, messageID string, i int) string {
+	return path.Join("media", archive.SafeName(convID), fmt.Sprintf("%s-%d", archive.SafeName(messageID), i))
 }
 
 func (c *Client) convertMessage(ctx context.Context, dir string, conv *archive.Conversation, m *gmproto.Message, run *mediaRun, stats *Stats) (archive.Message, bool) {
@@ -693,6 +755,12 @@ func (c *Client) convertMessage(ctx context.Context, dir string, conv *archive.C
 		}
 		media := part.GetMediaContent()
 		if media == nil {
+			continue
+		}
+		if saved, ok := run.have[attachmentKey(conv.ID, out.ID, i)]; ok {
+			out.Attachments = append(out.Attachments, saved)
+			run.done++
+			run.progress(run.done, run.total)
 			continue
 		}
 		preview := media.GetMediaID() == ""
@@ -791,6 +859,9 @@ type ExportOptions struct {
 	// RetryPreviews exports again any saved conversation that still has
 	// attachments saved only as previews, asking the phone for the originals.
 	RetryPreviews bool
+	// Update exports every saved conversation again to pick up new messages.
+	// It also fetches the conversation list again.
+	Update bool
 }
 
 // conversationList returns the saved list from an earlier run if there is
@@ -834,7 +905,20 @@ func (c *Client) conversationList(ctx context.Context, dir string, refresh bool,
 // dir are skipped, so an interrupted export can be resumed by running it again.
 func (c *Client) Export(ctx context.Context, dir string, opts ExportOptions, logf func(format string, args ...any)) (Stats, error) {
 	var stats Stats
-	convs, err := c.conversationList(ctx, dir, opts.RefreshList, logf)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	// A logout or revoked pairing can arrive at any point; nothing works after it.
+	go func() {
+		select {
+		case err := <-c.fatal:
+			cancel(err)
+		case <-ctx.Done():
+		}
+	}()
+	convs, err := c.conversationList(ctx, dir, opts.RefreshList || opts.Update, logf)
+	if cause := context.Cause(ctx); cause != nil {
+		return stats, cause
+	}
 	if err != nil {
 		return stats, err
 	}
@@ -847,8 +931,6 @@ func (c *Client) Export(ctx context.Context, dir string, opts ExportOptions, log
 		return stats, nil
 	}
 	workers := max(opts.Parallel, 1)
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
 	var mu sync.Mutex
 	jobs := make(chan int)
 	var wg sync.WaitGroup
@@ -873,7 +955,8 @@ func (c *Client) Export(ctx context.Context, dir string, opts ExportOptions, log
 	}
 	for i, raw := range convs {
 		id := raw.GetConversationID()
-		if archive.HasConversation(dir, id) && !(opts.RetryPreviews && archive.HasPreviews(dir, id)) {
+		old, err := archive.ReadConversation(dir, id)
+		if err == nil && !opts.Update && !old.Incomplete() && !(opts.RetryPreviews && old.HasPreviews()) {
 			mu.Lock()
 			stats.Skipped++
 			mu.Unlock()
@@ -926,14 +1009,30 @@ func (c *Client) exportConversation(ctx context.Context, dir string, raw *gmprot
 		stats.Failed = append(stats.Failed, raw.GetName())
 		return nil
 	}
-	if partial {
-		stats.Partial = append(stats.Partial, raw.GetName())
+	conv.Partial = partial
+	old, err := archive.ReadConversation(dir, id)
+	if err != nil {
+		old = nil // not saved yet, or unreadable and to be replaced
 	}
 	run := &mediaRun{progress: func(done, total int) {
 		if done%25 == 0 || done == total {
 			logf("%s: %d of %d attachments saved", label, done, total)
 		}
 	}}
+	// Originals already on disk are not asked for again.
+	run.have = map[string]archive.Attachment{}
+	if old != nil {
+		for _, m := range old.Messages {
+			for _, a := range m.Attachments {
+				if a.Path == "" || a.Thumbnail {
+					continue
+				}
+				if st, err := os.Stat(filepath.Join(dir, filepath.FromSlash(a.Path))); err == nil && st.Size() > 0 {
+					run.have[strings.TrimSuffix(a.Path, path.Ext(a.Path))] = a
+				}
+			}
+		}
+	}
 	for _, m := range messages {
 		for _, part := range m.GetMessageInfo() {
 			if part.GetMediaContent() != nil {
@@ -942,7 +1041,11 @@ func (c *Client) exportConversation(ctx context.Context, dir string, raw *gmprot
 		}
 	}
 	if run.total > 0 {
-		if n := c.requestOriginals(ctx, messages, func(n int) {
+		have := func(messageID string, i int) bool {
+			_, ok := run.have[attachmentKey(conv.ID, messageID, i)]
+			return ok
+		}
+		if n := c.requestOriginals(ctx, messages, have, func(n int) {
 			logf("%s: asked the phone for %d original photos and videos so far", label, n)
 		}); n > 0 {
 			logf("%s: waiting for the phone to upload %d original photos and videos...", label, n)
@@ -956,6 +1059,12 @@ func (c *Client) exportConversation(ctx context.Context, dir string, raw *gmprot
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+	}
+	if old != nil {
+		conv.Merge(old)
+	}
+	if conv.Partial {
+		stats.Partial = append(stats.Partial, raw.GetName())
 	}
 	if err := archive.WriteConversation(dir, conv); err != nil {
 		return err

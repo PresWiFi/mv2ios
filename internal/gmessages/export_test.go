@@ -2,13 +2,16 @@ package gmessages
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/preswifi/mv2ios/internal/archive"
@@ -98,5 +101,101 @@ func TestOpenWithoutSignIn(t *testing.T) {
 	}
 	if err := Unpair(context.Background(), session, t.Logf); err == nil {
 		t.Error("unpair without a sign-in succeeded")
+	}
+}
+
+// dropsOff answers the first page of the list, and any repeat of it while
+// alive, then nothing else.
+type dropsOff struct {
+	fakePhone
+	alive    bool
+	requests int
+}
+
+func (f *dropsOff) ListConversations(ctx context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+	first := req.Folder == gmproto.ListConversationsRequest_INBOX && req.Cursor == nil
+	f.requests++
+	if first && (f.alive || f.requests == 1) {
+		resp, err := f.fakePhone.ListConversations(ctx, req)
+		resp.Cursor = &gmproto.Cursor{LastItemID: "2", LastItemTimestamp: 1700000000000}
+		return resp, err
+	}
+	return nil, libgm.ErrPhoneNotResponding
+}
+
+func TestSilentPhoneDoesNotEndTheList(t *testing.T) {
+	logf := func(string, ...any) {}
+	dir := t.TempDir()
+	_, err := (&Client{api: &dropsOff{}}).Export(context.Background(), dir, ExportOptions{}, logf)
+	if !errors.Is(err, ErrListIncomplete) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, savedListName)); err == nil {
+		t.Error("a short list was cached")
+	}
+	// While it keeps answering, silence does mean the end.
+	convs, _, err := (&Client{api: &dropsOff{alive: true}}).listConversations(context.Background(), logf)
+	if err != nil || len(convs) != 2 {
+		t.Errorf("%d conversations, %v", len(convs), err)
+	}
+}
+
+type noDownloads struct{ fakePhone }
+
+func (*noDownloads) DownloadMedia(string, []byte) (io.ReadCloser, error) {
+	return nil, errors.New("HTTP 401: no space left")
+}
+
+func TestFailedDownloadIsRetriedAndNothingIsLost(t *testing.T) {
+	logf := func(string, ...any) {}
+	dir := t.TempDir()
+	export := func(api phone, opts ExportOptions) (Stats, []*archive.Conversation) {
+		t.Helper()
+		stats, err := (&Client{api: api}).Export(context.Background(), dir, opts, logf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		convs, err := archive.Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stats, convs
+	}
+	export(&noDownloads{}, ExportOptions{})
+	stats, convs := export(&fakePhone{}, ExportOptions{})
+	if stats.Conversations != 2 || convs[0].Messages[0].Attachments[0].Path == "" {
+		t.Fatalf("not retried: %+v", stats)
+	}
+	// A message the phone no longer returns, and a download that now fails.
+	convs[0].Messages = append(convs[0].Messages, archive.Message{ID: "older", Text: "kept"})
+	if err := archive.WriteConversation(dir, convs[0]); err != nil {
+		t.Fatal(err)
+	}
+	stats, convs = export(&noDownloads{}, ExportOptions{Update: true})
+	if stats.Conversations != 2 || len(convs[0].Messages) != 2 || convs[0].Incomplete() {
+		t.Fatalf("update lost something: %+v %+v", stats, convs[0])
+	}
+}
+
+func TestMergeKeepsCompleteness(t *testing.T) {
+	full := &archive.Conversation{Messages: []archive.Message{{ID: "1"}, {ID: "2"}}}
+	got := &archive.Conversation{Partial: true, Messages: []archive.Message{{ID: "2"}, {ID: "3"}}}
+	got.Merge(full)
+	if got.Partial || len(got.Messages) != 3 {
+		t.Errorf("%+v", got)
+	}
+}
+
+func TestFatalEventStopsTheExport(t *testing.T) {
+	c := &Client{api: &fakePhone{}, fatal: make(chan error, 1)}
+	gone := errors.New("the phone removed this pairing")
+	logf := func(format string, _ ...any) {
+		if strings.HasPrefix(format, "Found") {
+			c.fatal <- gone
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if _, err := c.Export(context.Background(), t.TempDir(), ExportOptions{}, logf); !errors.Is(err, gone) {
+		t.Fatalf("err = %v", err)
 	}
 }

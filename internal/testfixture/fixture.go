@@ -99,10 +99,14 @@ func Backup(parent string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	st, err := os.Stat(filepath.Join(dir, filepath.FromSlash(SMSFile)))
+	if err != nil {
+		return "", err
+	}
 	record, err := plist.Marshal(map[string]any{
 		"$version": 100000, "$archiver": "NSKeyedArchiver", "$top": map[string]any{"root": plist.UID(1)},
 		"$objects": []any{"$null",
-			map[string]any{"$class": plist.UID(3), "RelativePath": plist.UID(2), "Size": 1, "Mode": 33188,
+			map[string]any{"$class": plist.UID(3), "RelativePath": plist.UID(2), "Size": int(st.Size()), "Mode": 33188,
 				"InodeNumber": 5, "UserID": 501, "GroupID": 501, "LastModified": 1700000000,
 				"Birth": 1700000000, "LastStatusChange": 1700000000, "ProtectionClass": 3, "Flags": 0},
 			"Library/SMS/sms.db",

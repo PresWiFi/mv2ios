@@ -265,6 +265,10 @@ func TestInjectAndUndo(t *testing.T) {
 	// Every imported message needs attributedBody or iOS shows a blank bubble.
 	// Blank one out, as an earlier mv2ios version left them, and check a new
 	// run would repair it.
+	injected, err := os.ReadFile(smsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	db, err = openSQLite(smsPath)
 	if err != nil {
 		t.Fatal(err)
@@ -285,6 +289,10 @@ func TestInjectAndUndo(t *testing.T) {
 		t.Errorf("repair run = %+v, want 1 repaired and 4 duplicates", repair)
 	}
 
+	// Undo refuses a database changed by anyone else, this test included.
+	if err := os.WriteFile(smsPath, injected, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	latest, err := LatestUndo(undoRoot, backup)
 	if err != nil || latest != res.UndoDir {
 		t.Fatalf("LatestUndo = %q, %v; want %q", latest, err, res.UndoDir)

@@ -45,6 +45,9 @@ type Result struct {
 	// Moved counts messages from an earlier mv2ios run that were in the
 	// wrong chat or marked with the wrong sender, and have been moved.
 	Moved int
+	// Completed counts messages from an earlier run that gained attachments
+	// which were not there then.
+	Completed int
 	// RemovedChats counts group chats from an earlier run that were left
 	// empty by the move and deleted.
 	RemovedChats       int
@@ -66,6 +69,12 @@ type journal struct {
 	// can tell when a newer backup has since been made into the same folder.
 	LastBackup time.Time `json:"last_backup,omitempty"`
 	SMSDigest  []byte    `json:"sms_digest,omitempty"`
+	// Original and Written are the SHA-1 of each replaced file before and
+	// after inject. Journals from older versions have neither.
+	Original map[string][]byte `json:"original,omitempty"`
+	Written  map[string][]byte `json:"written,omitempty"`
+	// Unfinished is set while the backup is being written to.
+	Unfinished bool `json:"unfinished,omitempty"`
 }
 
 const journalName = "journal.json"
@@ -177,6 +186,13 @@ func Inject(backupDir, archiveDir string, opts Options) (Result, error) {
 		return res, err
 	}
 
+	source := backupDir // where the current Manifest.db and sms.db are read from
+	if undoDir, err := LatestUndo(opts.UndoRoot, backupDir); err == nil {
+		if source, err = recoverInterrupted(undoDir, backupDir, opts.DryRun, logf); err != nil {
+			return res, err
+		}
+	}
+
 	smsStored := storedPath(fileID(smsDomain, smsRelativePath))
 	work, err := os.MkdirTemp("", "mv2ios-")
 	if err != nil {
@@ -185,10 +201,10 @@ func Inject(backupDir, archiveDir string, opts Options) (Result, error) {
 	defer os.RemoveAll(work)
 	workManifest := filepath.Join(work, "Manifest.db")
 	workSMS := filepath.Join(work, "sms.db")
-	if err := copyFile(filepath.Join(backupDir, "Manifest.db"), workManifest); err != nil {
+	if err := copyFile(filepath.Join(source, "Manifest.db"), workManifest); err != nil {
 		return res, fmt.Errorf("read backup manifest: %w", err)
 	}
-	if err := copyFile(filepath.Join(backupDir, smsStored), workSMS); err != nil {
+	if err := copyFile(filepath.Join(source, smsStored), workSMS); err != nil {
 		return res, fmt.Errorf("the backup has no Messages database: %w", err)
 	}
 
@@ -234,6 +250,32 @@ func Inject(backupDir, archiveDir string, opts Options) (Result, error) {
 	}
 	owner := ppl.owner
 	var copies []pendingCopy
+	// attach stores one attachment file and joins it to a message.
+	attach := func(a archive.Attachment, attGUID string, rowID int64, fromMe bool, at time.Time) error {
+		src := archivePath(archiveDir, a.Path)
+		digest, size, err := sha1File(src)
+		if err != nil {
+			return err
+		}
+		name := attachmentName(a)
+		devicePath := attachmentDevicePath(attGUID, name)
+		id, err := man.addFile(mediaDomain, devicePath, size, digest)
+		if err != nil {
+			return fmt.Errorf("register attachment: %w", err)
+		}
+		copies = append(copies, pendingCopy{src: src, dst: storedPath(id)})
+		res.Attachments++
+		return sms.addAttachment(newAttachment{
+			guid:       attGUID,
+			messageID:  rowID,
+			devicePath: devicePath,
+			name:       name,
+			mimeType:   a.MimeType,
+			size:       size,
+			outgoing:   fromMe,
+			at:         at,
+		})
+	}
 	var rooms []string
 	taken := 0
 	for _, conv := range convs {
@@ -308,11 +350,37 @@ func Inject(backupDir, archiveDir string, opts Options) (Result, error) {
 				if err != nil {
 					return res, err
 				}
-				fixed, err := sms.repairBody(guid, msg.Text, attGUIDs)
+				rowID, have, err := sms.attachmentsOf(guid)
+				if err != nil {
+					return res, err
+				}
+				late := lateAttachments(msg.ID, have, usable)
+				all := make([]string, len(have))
+				for i, a := range have {
+					all[i] = a.guid
+				}
+				for _, a := range late {
+					attGUID, err := sms.freeAttachmentGUID(msg.ID, a)
+					if err != nil {
+						return res, err
+					}
+					if err := attach(a.Attachment, attGUID, rowID, fromMe, msg.Timestamp); err != nil {
+						return res, err
+					}
+					all = append(all, attGUID)
+				}
+				var fixed bool
+				if len(late) > 0 {
+					err = sms.setBody(guid, msg.Text, all)
+				} else {
+					fixed, err = sms.repairBody(guid, msg.Text, all)
+				}
 				if err != nil {
 					return res, err
 				}
 				switch {
+				case len(late) > 0:
+					res.Completed++
 				case moved:
 					res.Moved++
 				case fixed:
@@ -346,33 +414,9 @@ func Inject(backupDir, archiveDir string, opts Options) (Result, error) {
 				return res, err
 			}
 			for i, a := range usable {
-				src := archivePath(archiveDir, a.Path)
-				digest, size, err := sha1File(src)
-				if err != nil {
+				if err := attach(a, attGUIDs[i], rowID, fromMe, msg.Timestamp); err != nil {
 					return res, err
 				}
-				attGUID := attGUIDs[i]
-				name := attachmentName(a)
-				devicePath := attachmentDevicePath(attGUID, name)
-				id, err := man.addFile(mediaDomain, devicePath, size, digest)
-				if err != nil {
-					return res, fmt.Errorf("register attachment: %w", err)
-				}
-				copies = append(copies, pendingCopy{src: src, dst: storedPath(id)})
-				err = sms.addAttachment(newAttachment{
-					guid:       attGUID,
-					messageID:  rowID,
-					devicePath: devicePath,
-					name:       name,
-					mimeType:   a.MimeType,
-					size:       size,
-					outgoing:   fromMe,
-					at:         msg.Timestamp,
-				})
-				if err != nil {
-					return res, err
-				}
-				res.Attachments++
 			}
 			added++
 		}
@@ -415,29 +459,28 @@ func Inject(backupDir, archiveDir string, opts Options) (Result, error) {
 	if err := closeSQLite(manifestDB); err != nil {
 		return res, err
 	}
-	if opts.DryRun || (res.Messages == 0 && res.Repaired == 0 && res.Moved == 0 && res.RemovedChats == 0) {
+	if opts.DryRun || (res.Messages == 0 && res.Completed == 0 && res.Repaired == 0 && res.Moved == 0 && res.RemovedChats == 0) {
 		return res, nil
 	}
 
-	// Everything below changes the real backup. The originals are saved and
-	// the journal written first, so an interrupted run can still be undone.
-	undoDir, err := newUndoDir(opts.UndoRoot, info.UDID, now)
+	manifestDigest, _, err := sha1File(workManifest)
 	if err != nil {
-		return res, fmt.Errorf("save original files: %w", err)
+		return res, err
 	}
-	j := journal{BackupPath: backupDir, Created: now, Replaced: []string{"Manifest.db", filepath.ToSlash(smsStored)},
-		LastBackup: info.LastBackup, SMSDigest: digest}
+
+	// Everything below changes the real backup. The originals are saved and
+	// the journal written first, so an interrupted run can be rolled back.
+	smsRel := filepath.ToSlash(smsStored)
+	j := journal{BackupPath: backupDir, Created: now, Replaced: []string{"Manifest.db", smsRel},
+		LastBackup: info.LastBackup, SMSDigest: digest,
+		Written:    map[string][]byte{"Manifest.db": manifestDigest, smsRel: digest},
+		Unfinished: true}
 	for _, c := range copies {
 		j.Added = append(j.Added, filepath.ToSlash(c.dst))
 	}
-	for _, rel := range j.Replaced {
-		if err := copyFile(filepath.Join(backupDir, filepath.FromSlash(rel)), filepath.Join(undoDir, filepath.FromSlash(rel))); err != nil {
-			return res, fmt.Errorf("save original files: %w", err)
-		}
-	}
-	data, _ := json.MarshalIndent(j, "", "  ")
-	if err := os.WriteFile(filepath.Join(undoDir, journalName), data, 0o600); err != nil {
-		return res, err
+	undoDir, err := saveOriginals(opts.UndoRoot, info.UDID, &j)
+	if err != nil {
+		return res, fmt.Errorf("save original files: %w", err)
 	}
 	res.UndoDir = undoDir
 
@@ -452,7 +495,137 @@ func Inject(backupDir, archiveDir string, opts Options) (Result, error) {
 	if err := replaceFile(workManifest, filepath.Join(backupDir, "Manifest.db")); err != nil {
 		return res, err
 	}
-	return res, nil
+	j.Unfinished = false
+	return res, writeJournal(undoDir, j)
+}
+
+// copyOriginal is replaced by a test to make saving the originals fail.
+var copyOriginal = copyFile
+
+// saveOriginals creates the undo folder for one run. It is built under a
+// temporary name, so a folder with a real name is always a complete one.
+func saveOriginals(root, udid string, j *journal) (string, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", err
+	}
+	tmp, err := os.MkdirTemp(root, ".partial-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp) // fails harmlessly once renamed
+	j.Original = map[string][]byte{}
+	for _, rel := range j.Replaced {
+		saved := filepath.Join(tmp, filepath.FromSlash(rel))
+		if err := copyOriginal(filepath.Join(j.BackupPath, filepath.FromSlash(rel)), saved); err != nil {
+			return "", err
+		}
+		if j.Original[rel], _, err = sha1File(saved); err != nil {
+			return "", err
+		}
+		syncDir(filepath.Dir(saved))
+	}
+	if err := writeJournal(tmp, *j); err != nil {
+		return "", err
+	}
+	// Never reuse a name, which would overwrite an earlier run's originals;
+	// names sort in the order they were made.
+	base := filepath.Join(root, fmt.Sprintf("%s-%s", udid, j.Created.Format("20060102-150405")))
+	dir := base
+	for i := 1; fileExists(dir); i++ {
+		dir = fmt.Sprintf("%s.%03d", base, i)
+	}
+	if err := os.Rename(tmp, dir); err != nil {
+		return "", err
+	}
+	syncDir(root)
+	return dir, nil
+}
+
+func writeJournal(dir string, j journal) error {
+	data, err := json.MarshalIndent(j, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, journalName+".tmp")
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, journalName)); err != nil {
+		return err
+	}
+	syncDir(dir)
+	return nil
+}
+
+// syncDir makes renames in dir durable. Not every system can do this.
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+}
+
+func readJournal(undoDir string) (journal, error) {
+	var j journal
+	data, err := os.ReadFile(filepath.Join(undoDir, journalName))
+	if err != nil {
+		return j, err
+	}
+	return j, json.Unmarshal(data, &j)
+}
+
+// backupState compares the replaced files with what the journal recorded.
+// written: inject finished replacing them. ours: each is either as inject
+// found it or as it left it, so restoring the originals loses nothing.
+func backupState(j journal) (written, ours bool) {
+	written, ours = true, true
+	for _, rel := range j.Replaced {
+		digest, _, err := sha1File(filepath.Join(j.BackupPath, filepath.FromSlash(rel)))
+		isWritten := err == nil && bytes.Equal(digest, j.Written[rel])
+		written = written && isWritten
+		ours = ours && (isWritten || err == nil && bytes.Equal(digest, j.Original[rel]))
+	}
+	return written, ours
+}
+
+// recoverInterrupted deals with a run that was killed, or ran out of disk
+// space, while writing to the backup. Left alone, the next run would find its
+// messages already there and never complete the manifest. It returns the
+// folder to read the backup's databases from.
+func recoverInterrupted(undoDir, backupDir string, dryRun bool, logf func(string, ...any)) (string, error) {
+	j, err := readJournal(undoDir)
+	if err != nil || !j.Unfinished {
+		return backupDir, err
+	}
+	switch written, ours := backupState(j); {
+	case !ours:
+		return backupDir, nil // a newer backup has replaced what that run wrote
+	case dryRun && written:
+		return backupDir, nil
+	case dryRun:
+		logf("An earlier run was interrupted. Writing to the backup will roll it back first.")
+		return undoDir, nil
+	case written:
+		// Only the note that it finished is missing.
+		j.Unfinished = false
+		return backupDir, writeJournal(undoDir, j)
+	}
+	logf("An earlier run was interrupted; rolling it back first.")
+	if err := Undo(undoDir); err != nil {
+		return backupDir, fmt.Errorf("roll back the interrupted run: %w", err)
+	}
+	return backupDir, nil
 }
 
 // replaceFile swaps dst for src in one step, so dst is never left half written.
@@ -471,25 +644,41 @@ func replaceFile(src, dst string) error {
 
 // Undo puts a backup back the way it was before the Inject that created undoDir.
 func Undo(undoDir string) error {
-	data, err := os.ReadFile(filepath.Join(undoDir, journalName))
+	j, err := readJournal(undoDir)
 	if err != nil {
-		return err
-	}
-	var j journal
-	if err := json.Unmarshal(data, &j); err != nil {
 		return err
 	}
 	if _, err := os.Stat(filepath.Join(j.BackupPath, "Manifest.db")); err != nil {
 		return fmt.Errorf("the backup at %s is no longer there: %w", j.BackupPath, err)
 	}
-	if newerBackup(j) {
-		return fmt.Errorf("a new backup was made into %s after mv2ios changed it; undoing would overwrite it "+
-			"with older files, so nothing was changed. The saved originals are in %s", j.BackupPath, undoDir)
+	changed := false
+	if j.Written == nil {
+		changed = newerBackup(j)
+	} else if _, ours := backupState(j); !ours {
+		changed = true
+	}
+	if changed {
+		return fmt.Errorf("the backup at %s has changed since mv2ios wrote to it, probably because a new backup "+
+			"was made into it; undoing would overwrite that with older files, so nothing was changed. "+
+			"The saved originals are in %s", j.BackupPath, undoDir)
+	}
+	// Check every saved original before putting any of them back.
+	for _, rel := range j.Replaced {
+		digest, _, err := sha1File(filepath.Join(undoDir, filepath.FromSlash(rel)))
+		if err == nil && j.Original != nil && !bytes.Equal(digest, j.Original[rel]) {
+			err = errors.New("it is damaged")
+		}
+		if err != nil {
+			return fmt.Errorf("saved original %s in %s: %w", rel, undoDir, err)
+		}
 	}
 	for _, rel := range j.Replaced {
 		if err := replaceFile(filepath.Join(undoDir, filepath.FromSlash(rel)), filepath.Join(j.BackupPath, filepath.FromSlash(rel))); err != nil {
 			return err
 		}
+	}
+	for _, rel := range j.Replaced { // left by a run that was killed
+		os.Remove(filepath.Join(j.BackupPath, filepath.FromSlash(rel)) + ".mv2ios-tmp")
 	}
 	for _, rel := range j.Added {
 		if err := os.Remove(filepath.Join(j.BackupPath, filepath.FromSlash(rel))); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -499,8 +688,8 @@ func Undo(undoDir string) error {
 	return os.RemoveAll(undoDir)
 }
 
-// newerBackup reports whether backup software has written to the folder again
-// since inject did. Both signs are required, so that an untouched or half
+// newerBackup is the check for journals without file hashes: whether backup
+// software has written to the folder again since inject did. Both signs are required, so that an untouched or half
 // written import can always be undone.
 func newerBackup(j journal) bool {
 	info, err := ReadInfo(j.BackupPath)
@@ -509,23 +698,6 @@ func newerBackup(j journal) bool {
 	}
 	digest, _, err := sha1File(filepath.Join(j.BackupPath, storedPath(fileID(smsDomain, smsRelativePath))))
 	return err == nil && !bytes.Equal(digest, j.SMSDigest)
-}
-
-// newUndoDir creates an empty folder for one run's originals. It never reuses
-// one, which would overwrite them; names sort in the order they were made.
-func newUndoDir(root, udid string, now time.Time) (string, error) {
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return "", err
-	}
-	base := filepath.Join(root, fmt.Sprintf("%s-%s", udid, now.Format("20060102-150405")))
-	dir := base
-	for i := 1; ; i++ {
-		err := os.Mkdir(dir, 0o700)
-		if !errors.Is(err, os.ErrExist) || i > 999 {
-			return dir, err
-		}
-		dir = fmt.Sprintf("%s.%03d", base, i)
-	}
 }
 
 // LatestUndo returns the most recent undo folder for the backup at backupDir.
@@ -539,10 +711,10 @@ func LatestUndo(undoRoot, backupDir string) (string, error) {
 	latest, created := "", time.Time{}
 	for _, e := range entries {
 		dir := filepath.Join(undoRoot, e.Name())
-		data, err := os.ReadFile(filepath.Join(dir, journalName))
-		var j journal
-		if err != nil || json.Unmarshal(data, &j) != nil {
-			continue // a run that stopped before changing anything
+		j, err := readJournal(dir)
+		if err != nil || strings.HasPrefix(e.Name(), ".") ||
+			slices.ContainsFunc(j.Replaced, func(rel string) bool { return !fileExists(filepath.Join(dir, filepath.FromSlash(rel))) }) {
+			continue // unfinished or damaged; nothing can be restored from it
 		}
 		if got, err := os.Stat(j.BackupPath); err != nil || !os.SameFile(want, got) {
 			continue

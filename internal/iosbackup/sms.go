@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/preswifi/mv2ios/internal/archive"
 )
 
 const (
@@ -458,6 +460,98 @@ func (s *smsDB) repairBody(guid, text string, attachmentGUIDs []string) (bool, e
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+type oldAttachment struct {
+	guid, name string
+	size       int64
+}
+
+// attachmentsOf returns a message's row and its attachments in order.
+func (s *smsDB) attachmentsOf(guid string) (rowID int64, out []oldAttachment, err error) {
+	if err := s.tx.QueryRow(`SELECT ROWID FROM message WHERE guid = ?`, guid).Scan(&rowID); err != nil {
+		return 0, nil, err
+	}
+	rows, err := s.tx.Query(`
+		SELECT a.guid, COALESCE(a.transfer_name, ''), COALESCE(a.total_bytes, 0) FROM attachment a
+		JOIN message_attachment_join j ON j.attachment_id = a.ROWID
+		WHERE j.message_id = ? ORDER BY a.ROWID`, rowID)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var a oldAttachment
+		if err := rows.Scan(&a.guid, &a.name, &a.size); err != nil {
+			return 0, nil, err
+		}
+		out = append(out, a)
+	}
+	return rowID, out, rows.Err()
+}
+
+type lateAttachment struct {
+	archive.Attachment
+	index int
+}
+
+// lateAttachments picks the usable attachments a message does not have yet.
+// It never picks more than the difference in number, so that a preview
+// replaced by its original since the import is not added a second time.
+func lateAttachments(messageID string, have []oldAttachment, usable []archive.Attachment) []lateAttachment {
+	want := len(usable) - len(have)
+	if want <= 0 {
+		return nil
+	}
+	taken := make([]bool, len(usable))
+	// Match by name and size first, then by name alone.
+	matched := make([]bool, len(have))
+	for _, sameSize := range []bool{true, false} {
+		for i, h := range have {
+			for k, a := range usable {
+				if !matched[i] && !taken[k] && attachmentName(a) == h.name && (!sameSize || a.Size == h.size) {
+					matched[i], taken[k] = true, true
+				}
+			}
+		}
+	}
+	var out []lateAttachment
+	for k, a := range usable {
+		if !taken[k] && len(out) < want {
+			out = append(out, lateAttachment{a, k})
+		}
+	}
+	return out
+}
+
+// freeAttachmentGUID derives a GUID no attachment in the database has yet.
+func (s *smsDB) freeAttachmentGUID(messageID string, a lateAttachment) (string, error) {
+	for k := a.index; ; k++ {
+		guid := derivedGUID("attachment", fmt.Sprintf("%s#%d", messageID, k))
+		var n int
+		if err := s.tx.QueryRow(`SELECT COUNT(*) FROM attachment WHERE guid = ?`, guid).Scan(&n); err != nil || n == 0 {
+			return guid, err
+		}
+	}
+}
+
+// setBody rewrites a message's text for a new set of attachments.
+func (s *smsDB) setBody(guid, text string, attachmentGUIDs []string) error {
+	values := map[string]any{
+		"text":                  strings.Repeat(attachmentPlaceholder, len(attachmentGUIDs)) + text,
+		"attributedBody":        attributedBody(text, attachmentGUIDs),
+		"part_count":            partCount(text, attachmentGUIDs),
+		"cache_has_attachments": true,
+	}
+	for column, v := range values {
+		if !s.columns["message"][column] {
+			continue
+		}
+		if _, err := s.tx.Exec(`UPDATE message SET `+column+` = ? WHERE guid = ?`, v, guid); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type newMessage struct {

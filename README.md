@@ -37,7 +37,9 @@ mv2ios gui -listen 0.0.0.0:8080   # also serve the page to other computers on yo
 
 `pair` uses a temporary Chrome/Edge/Brave profile to get the Google sign-in, stored locally until `unpair`. If that fails, use `pair -paste`.
 
-`export` resumes where it stopped. `inject -write` backs up the originals for `undo`.
+`export` resumes where it stopped, and retries conversations that stopped early and attachments that failed. It leaves other saved conversations alone; `export -update` picks up new messages in them. On macOS, quit the sign-in browser (Cmd+Q) rather than only closing its window.
+
+`inject -write` backs up the originals for `undo`. If a write is interrupted, the next `inject -write` rolls it back first. `undo` refuses once the backup has changed, for example after backing up again.
 
 Before restoring, turn off **Settings > [your name] > iCloud > Messages** so iCloud doesn't overwrite the history (turn it back on after), and turn off **Find My**, or iOS refuses the restore.
 
@@ -79,7 +81,7 @@ go test ./...
 Set `MV2IOS_DEBUG=1` to see the Google Messages protocol log.
 Set `MV2IOS_NO_BROWSER=1` to stop `gui` from opening a browser by itself.
 
-`gui -listen 0.0.0.0:8080` serves the page on your network; it prints an address with a secret for each network interface. Anyone with that address can use mv2ios on the computer, so use it only on a network you trust. "Sign in with Google" opens a browser on the computer running mv2ios; from another computer use the QR code or paste option instead.
+`gui -listen 0.0.0.0:8080` serves the page on your network; it prints an address with a secret for each network interface. Anyone with that address can use mv2ios on the computer, so use it only on a network you trust. The connection is plain HTTP: from another computer, anyone watching the network can read it, including a pasted Google sign-in, which gives access to your Google account. "Sign in with Google" opens a browser on the computer running mv2ios; from another computer use the QR code or paste option instead.
 
 Push a tag like `v0.1.0`; GitHub Actions attaches macOS and Linux binaries to a draft release.
 

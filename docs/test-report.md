@@ -73,7 +73,7 @@ All manual, synthetic, at both widths unless noted.
 
 | Bug | Test |
 |---|---|
-| `undo` after making a new backup overwrote it with old files. It now refuses (the backup date is newer and `sms.db` is not what mv2ios wrote) | auto |
+| `undo` after making a new backup overwrote it with old files. It now refuses (see finding 2) | auto |
 | `undo` could restore a different folder with the same device ID, and report success for the one you named | auto |
 | `inject -write` with a relative `-backup` could not be undone from another folder | auto |
 | Two writes in the same second would overwrite the saved originals | auto (back-to-back writes) |
@@ -94,12 +94,39 @@ All manual, synthetic, at both widths unless noted.
 | GUI: paste instructions overflowed on a phone | script |
 | Ctrl+C took 3 s with a page open | script |
 
+## Code audit
+
+Findings from the audit of 76fb459. "Already" means the fix was in before this round; those were checked by reading the code.
+
+| # | Finding | Status | Test |
+|---|---|---|---|
+| 1 | Cut-off conversation list accepted as complete | Fixed: silence only counts if the phone still answers a request it answered before; the archive request is retried | auto |
+| 2 | Stale undo overwrites a newer backup | Fixed: the journal records file hashes | auto |
+| 3 | Partial conversations and failed downloads saved as finished | Fixed: retried and merged; `export -update` (GUI checkbox) for new messages | auto |
+| 4 | Interrupted write leaves a bad manifest | Fixed: the next inject rolls it back; verify checks Manifest rows, sizes and digests of `sms.db` and attachments | auto |
+| 5 | Ctrl+C on gui does not wait for the job | Waiting and Stop: already. Added: no job starts while quitting; SIGTERM and SIGHUP also wait. A second Ctrl+C still quits at once | code review |
+| 6 | Fatal events ignored after connecting | Fixed | auto |
+| 7 | Cookies pasted over plain HTTP | Warning in the GUI and README | code review |
+| 8 | Failed save of originals hides a good undo | Fixed: built under a temporary name, then renamed; damaged folders skipped | auto |
+| 9 | `pair -paste` truncated long lines | Already | manual (earlier) |
+| 10 | Undo keyed by folder name | Already | auto |
+| 11 | Chrome on macOS keeps running | Wording now says to quit the browser. Not verified on a Mac | not testable here |
+| 12 | Later Ctrl+C swallowed | Already | code review |
+| 13 | `saveSession` unlocked, not atomic | Fixed | code review |
+| 14 | Imported message never gains a later attachment | Fixed | auto |
+| 15 | Snap Chromium private `/tmp` | Profile goes in `~/snap/<name>/common`. Not tried with a snap | not testable here |
+| 16 | Replayed dry run enables "Add to backup" | Already | code review |
+| 17 | `gui -listen` on port 80 | Already | code review |
+
+The GUI changes (warning, new checkbox, verify and inject notes) were not viewed in a browser.
+
 ## Not fixed
 
-- Messages with text imported using `-no-attachments` don't get their attachments on a later run. Undo, then inject again.
 - `-retry-previews` originals don't replace previews already injected. Undo, then inject again.
-- Attachments that failed to download are not retried. Export to a new folder.
 - `verify` reports messages as missing if you used `-limit` or `-no-attachments`.
+- `verify`'s Manifest.db check has not been run on a backup made by a real iPhone; if it reports files you did not change, say so.
+- `undo` now also refuses if restore software rewrites `Manifest.db` or `sms.db` in the backup folder (not checked with Finder or `idevicebackup2`).
+- An attachment that can never be downloaded makes its conversation be fetched again on every export.
 - On macOS, if the terminal lacks Full Disk Access, mv2ios may say no backups were found rather than permission denied (not verified).
 - Undo leaves empty folders it created inside the backup.
 

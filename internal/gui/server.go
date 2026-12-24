@@ -65,6 +65,7 @@ type server struct {
 	cancel  context.CancelFunc
 	history []event
 	running sync.WaitGroup
+	closing bool // quitting: no new job may start
 	subs    map[chan event]struct{}
 }
 
@@ -135,8 +136,12 @@ func Run(ctx context.Context, cfg Config) error {
 	go func() {
 		<-ctx.Done()
 		s.mu.Lock()
+		s.closing = true
 		if s.cancel != nil {
 			s.cancel()
+		}
+		if s.job != "" {
+			fmt.Printf("\nWaiting for the %s step to finish. Press Ctrl+C again to quit anyway.\n", s.job)
 		}
 		s.mu.Unlock()
 		shutdown, done := context.WithTimeout(context.Background(), 3*time.Second)
@@ -319,6 +324,11 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 // start runs fn as the one job allowed at a time.
 func (s *server) start(w http.ResponseWriter, name string, fn func(ctx context.Context) (any, error)) {
 	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		http.Error(w, "mv2ios is quitting.", http.StatusServiceUnavailable)
+		return
+	}
 	if s.job != "" {
 		s.mu.Unlock()
 		http.Error(w, "Another step is still running.", http.StatusConflict)
@@ -394,6 +404,12 @@ type backupJSON struct {
 	CanUndo    bool   `json:"canUndo"`
 }
 
+func isLoopback(remoteAddr string) bool {
+	host, _, _ := net.SplitHostPort(remoteAddr)
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (s *server) state(w http.ResponseWriter, r *http.Request) {
 	archiveDir := r.URL.Query().Get("archive")
 	if archiveDir == "" {
@@ -425,6 +441,9 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 		"job":           job,
 		"donateURL":     DonateURL,
 		"cookieURL":     gmessages.CookieURL,
+		"closeHint":     gmessages.CloseBrowserHint(),
+		// Another computer's traffic, sign-in cookies included, is plain HTTP.
+		"insecure": !isLoopback(r.RemoteAddr),
 	})
 }
 
@@ -456,7 +475,7 @@ func (s *server) pair(w http.ResponseWriter, r *http.Request) {
 			cookies, err = gmessages.ParseCookies(req.Pasted)
 		} else {
 			s.logf("A browser window is opening. Sign in with the Google account used by Google Messages on the phone.")
-			s.logf("When the Google Messages page has loaded, close that window to continue.")
+			s.logf("When the Google Messages page has loaded, %s to continue.", gmessages.CloseBrowserHint())
 			cookies, err = gmessages.BrowserCookies(ctx)
 			if err != nil && ctx.Err() == nil {
 				s.broadcast(event{Kind: "paste", Text: err.Error()})
@@ -478,6 +497,7 @@ func (s *server) export(w http.ResponseWriter, r *http.Request) {
 		Archive       string `json:"archive"`
 		RefreshList   bool   `json:"refreshList"`
 		RetryPreviews bool   `json:"retryPreviews"`
+		Update        bool   `json:"update"`
 	}
 	if err := readJSON(w, r, &req); err != nil || req.Archive == "" {
 		http.Error(w, "choose a folder to save to", http.StatusBadRequest)
@@ -492,7 +512,7 @@ func (s *server) export(w http.ResponseWriter, r *http.Request) {
 		defer client.Close()
 		s.logf("Connected.")
 		stats, err := client.Export(ctx, req.Archive, gmessages.ExportOptions{
-			RefreshList: req.RefreshList, RetryPreviews: req.RetryPreviews, Parallel: 3,
+			RefreshList: req.RefreshList, RetryPreviews: req.RetryPreviews, Update: req.Update, Parallel: 3,
 		}, s.logf)
 		switch {
 		case errors.Is(err, gmessages.ErrListIncomplete):

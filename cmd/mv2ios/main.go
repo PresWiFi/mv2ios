@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/mdp/qrterminal/v3"
 
@@ -67,6 +68,14 @@ func main() {
 	// The first Ctrl+C asks the step to stop; a second one quits outright, for
 	// prompts and steps that cannot be interrupted.
 	context.AfterFunc(ctx, stop)
+	// Closing the terminal or a plain kill must not cut off a write either. A
+	// closing terminal can signal twice, so these stay caught.
+	quit := []os.Signal{syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) { // leave nohup working
+		quit = append(quit, syscall.SIGHUP)
+	}
+	ctx, stopQuit := signal.NotifyContext(ctx, quit...)
+	defer stopQuit()
 	if runtime.GOOS == "windows" {
 		fmt.Fprintln(os.Stderr, windowsNotice)
 	}
@@ -212,7 +221,7 @@ func pairGoogle(ctx context.Context, cookieFile string, paste bool) error {
 	default:
 		fmt.Println("A browser window is opening. Sign in with the Google account used by")
 		fmt.Println("Google Messages on the phone. When the Google Messages page has loaded,")
-		fmt.Println("CLOSE THE WINDOW to continue.")
+		fmt.Println(strings.ToUpper(gmessages.CloseBrowserHint()), "to continue.")
 		if cookies, err = gmessages.BrowserCookies(ctx); err != nil && ctx.Err() == nil {
 			fmt.Printf("\nThe browser sign-in did not work (%v).\nFalling back to copying the sign-in by hand.\n", err)
 			cookies, err = pastedCookies(ctx)
@@ -234,6 +243,7 @@ func export(ctx context.Context, args []string) error {
 	listOnly := fs.Bool("list-only", false, "only fetch the conversation list, then stop")
 	parallel := fs.Int("parallel", 3, "how many conversations to export at the same time")
 	retryPreviews := fs.Bool("retry-previews", false, "export again the saved conversations that have photos saved only as previews")
+	update := fs.Bool("update", false, "export the saved conversations again to pick up new messages")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -245,7 +255,7 @@ func export(ctx context.Context, args []string) error {
 	}
 	defer client.Close()
 	fmt.Println("Connected.")
-	stats, err := client.Export(ctx, *out, gmessages.ExportOptions{RefreshList: *refresh, ListOnly: *listOnly, RetryPreviews: *retryPreviews, Parallel: *parallel}, logf)
+	stats, err := client.Export(ctx, *out, gmessages.ExportOptions{RefreshList: *refresh, ListOnly: *listOnly, RetryPreviews: *retryPreviews, Update: *update, Parallel: *parallel}, logf)
 	if errors.Is(err, gmessages.ErrListIncomplete) {
 		return fmt.Errorf("%w.\nNothing was exported, so no conversations are left behind unnoticed. Unlock the phone,\nopen Google Messages, and run export again", err)
 	}
@@ -255,17 +265,17 @@ func export(ctx context.Context, args []string) error {
 	fmt.Printf("\nSaved %d conversations (%d messages, %d attachments) to %s\n",
 		stats.Conversations, stats.Messages, stats.Media, *out)
 	if stats.Skipped > 0 {
-		fmt.Printf("%d conversations were already saved by an earlier run and were left alone.\n", stats.Skipped)
+		fmt.Printf("%d conversations were already saved by an earlier run and were left alone.\nPass -update to pick up new messages in them.\n", stats.Skipped)
 	}
 	if stats.Previews > 0 {
 		fmt.Printf("%d attachments were only available as small previews; the phone did not send the originals.\n", stats.Previews)
 		fmt.Println("Run \"mv2ios export -retry-previews\" to ask for them again.")
 	}
 	if stats.MediaFailed > 0 {
-		fmt.Printf("%d attachments could not be downloaded; their messages were saved without them.\n", stats.MediaFailed)
+		fmt.Printf("%d attachments could not be downloaded; their messages were saved without them.\nRun export again to retry them.\n", stats.MediaFailed)
 	}
 	if len(stats.Partial) > 0 {
-		fmt.Printf("%d conversations stopped early when the phone did not answer; their oldest messages may be missing: %q\n", len(stats.Partial), stats.Partial)
+		fmt.Printf("%d conversations stopped early when the phone did not answer; their oldest messages may be missing: %q\nRun export again to retry them.\n", len(stats.Partial), stats.Partial)
 	}
 	if len(stats.Failed) > 0 {
 		fmt.Printf("%d conversations failed and were NOT saved: %q\nRun export again to retry them.\n", len(stats.Failed), stats.Failed)
@@ -365,6 +375,9 @@ func inject(args []string) error {
 	}
 	if res.Moved > 0 {
 		fmt.Printf("%d messages from an earlier import were in the wrong chat or had the wrong sender and were moved.\n", res.Moved)
+	}
+	if res.Completed > 0 {
+		fmt.Printf("%d messages from an earlier import were given attachments they did not have.\n", res.Completed)
 	}
 	if res.RemovedChats > 0 {
 		fmt.Printf("%d group chats from an earlier import were left empty by that and removed.\n", res.RemovedChats)
@@ -484,7 +497,13 @@ func verify(args []string) error {
 		}
 		fmt.Println("Wrote", *csvPath)
 	}
-	problems := t.Problems()
+	if len(res.ManifestProblems) > 0 {
+		fmt.Println("\nThe backup's file list does not match its files, so do not restore it:")
+		for _, p := range res.ManifestProblems {
+			fmt.Println("  " + p)
+		}
+	}
+	problems := t.Problems() + len(res.ManifestProblems)
 	if problems == 0 {
 		fmt.Println("\nEverything in the export is on the iPhone as it should be.")
 		return nil
