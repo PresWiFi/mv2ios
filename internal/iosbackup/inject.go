@@ -653,7 +653,7 @@ func Undo(undoDir string) error {
 	}
 	changed := false
 	if j.Written == nil {
-		changed = newerBackup(j)
+		changed = newerBackup(undoDir, j)
 	} else if _, ours := backupState(j); !ours {
 		changed = true
 	}
@@ -688,16 +688,35 @@ func Undo(undoDir string) error {
 	return os.RemoveAll(undoDir)
 }
 
-// newerBackup is the check for journals without file hashes: whether backup
-// software has written to the folder again since inject did. Both signs are required, so that an untouched or half
-// written import can always be undone.
-func newerBackup(j journal) bool {
-	info, err := ReadInfo(j.BackupPath)
-	if err != nil || j.LastBackup.IsZero() || !info.LastBackup.After(j.LastBackup) {
-		return false
+// newerBackup is the check for journals from older versions, which did not
+// record what inject wrote to every file: whether backup software has written
+// to the folder since. A file identical to its saved original is safe to
+// restore, and sms.db must otherwise be as inject left it, if that is known.
+// Any other difference is inject's own only if the backup is not dated later.
+func newerBackup(undoDir string, j journal) bool {
+	since := j.LastBackup
+	if since.IsZero() {
+		since = j.Created // the oldest journals have no backup date either
 	}
-	digest, _, err := sha1File(filepath.Join(j.BackupPath, storedPath(fileID(smsDomain, smsRelativePath))))
-	return err == nil && !bytes.Equal(digest, j.SMSDigest)
+	for _, rel := range j.Replaced {
+		digest, _, err := sha1File(filepath.Join(j.BackupPath, filepath.FromSlash(rel)))
+		if err != nil {
+			return true
+		}
+		if saved, _, err := sha1File(filepath.Join(undoDir, filepath.FromSlash(rel))); err == nil && bytes.Equal(digest, saved) {
+			continue
+		}
+		if rel != "Manifest.db" && j.SMSDigest != nil {
+			if !bytes.Equal(digest, j.SMSDigest) {
+				return true
+			}
+			continue
+		}
+		if info, err := ReadInfo(j.BackupPath); err != nil || info.LastBackup.After(since) {
+			return true
+		}
+	}
+	return false
 }
 
 // LatestUndo returns the most recent undo folder for the backup at backupDir.

@@ -101,7 +101,7 @@ Findings from the audit of 76fb459. "Already" means the fix was in before this r
 | # | Finding | Status | Test |
 |---|---|---|---|
 | 1 | Cut-off conversation list accepted as complete | Fixed: silence only counts if the phone still answers a request it answered before; the archive request is retried | auto |
-| 2 | Stale undo overwrites a newer backup | Fixed: the journal records file hashes | auto |
+| 2 | Stale undo overwrites a newer backup | Fixed: the journal records file hashes. Undo journals without them (older versions) are refused if the backup is dated later and `Manifest.db` differs from the saved original, or `sms.db` or `Manifest.db` is missing | auto |
 | 3 | Partial conversations and failed downloads saved as finished | Fixed: retried and merged; `export -update` (GUI checkbox) for new messages | auto |
 | 4 | Interrupted write leaves a bad manifest | Fixed: the next inject rolls it back; verify checks Manifest rows, sizes and digests of `sms.db` and attachments | auto |
 | 5 | Ctrl+C on gui does not wait for the job | Waiting and Stop: already. Added: no job starts while quitting; SIGTERM and SIGHUP also wait. A second Ctrl+C still quits at once | code review |

@@ -3,9 +3,12 @@ package iosbackup
 import (
 	"bytes"
 	"errors"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/preswifi/mv2ios/internal/archive"
 )
@@ -141,4 +144,119 @@ func TestLateAttachmentIsAdded(t *testing.T) {
 	if again, err := Inject(backup, arch, Options{UndoRoot: root}); err != nil || again.Attachments != 0 {
 		t.Fatalf("again: %+v, %v", again, err)
 	}
+}
+
+// The kinds of undo journal: the current one, and the two older formats.
+var journalKinds = []struct {
+	name  string
+	strip func(*journal)
+}{
+	{"current", func(*journal) {}},
+	{"no file hashes", func(j *journal) { j.Original, j.Written = nil, nil }},
+	{"oldest", func(j *journal) { j.Original, j.Written, j.SMSDigest, j.LastBackup = nil, nil, nil, time.Time{} }},
+}
+
+func dateBackup(t *testing.T, backup string, at time.Time) {
+	t.Helper()
+	writePlist(t, filepath.Join(backup, "Info.plist"), map[string]any{
+		"Device Name": "Test iPhone", "Product Version": "18.0", "Last Backup Date": at})
+}
+
+func injectAs(t *testing.T, strip func(*journal)) (backup, undoDir string, sms, manifest []byte) {
+	t.Helper()
+	backup = makeBackup(t)
+	dateBackup(t, backup, firstMessage)
+	sms, manifest = files(t, backup)
+	res, err := Inject(backup, makeArchive(t), Options{UndoRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := readJournal(res.UndoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strip(&j)
+	if err := writeJournal(res.UndoDir, j); err != nil {
+		t.Fatal(err)
+	}
+	return backup, res.UndoDir, sms, manifest
+}
+
+func TestUndoRefusesANewerBackup(t *testing.T) {
+	smsPath := storedPath(fileID(smsDomain, smsRelativePath))
+	for _, kind := range journalKinds {
+		for _, change := range []struct {
+			name, file string
+			remove     bool
+		}{
+			{"rewritten Manifest.db", "Manifest.db", false},
+			{"missing Manifest.db", "Manifest.db", true},
+			{"missing sms.db", smsPath, true},
+			{"rewritten sms.db", smsPath, false},
+		} {
+			t.Run(kind.name+"/"+change.name, func(t *testing.T) {
+				backup, undoDir, _, _ := injectAs(t, kind.strip)
+				dateBackup(t, backup, time.Now().Add(time.Hour))
+				path := filepath.Join(backup, change.file)
+				if change.remove {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					data, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					put(t, path, append(data, 0))
+				}
+				before := tree(t, backup, undoDir)
+				if err := Undo(undoDir); err == nil {
+					t.Fatal("undo overwrote a newer backup")
+				}
+				if !maps.Equal(before, tree(t, backup, undoDir)) {
+					t.Fatal("a refused undo changed files")
+				}
+			})
+		}
+	}
+}
+
+// Killed after sms.db was replaced and before Manifest.db was.
+func TestUndoOfAHalfFinishedInject(t *testing.T) {
+	for _, kind := range journalKinds {
+		t.Run(kind.name, func(t *testing.T) {
+			backup, undoDir, sms, manifest := injectAs(t, func(j *journal) {
+				kind.strip(j)
+				j.Unfinished = true
+			})
+			put(t, filepath.Join(backup, "Manifest.db"), manifest)
+			if err := Undo(undoDir); err != nil {
+				t.Fatal(err)
+			}
+			gotSMS, gotManifest := files(t, backup)
+			if !bytes.Equal(gotSMS, sms) || !bytes.Equal(gotManifest, manifest) {
+				t.Fatal("undo did not restore the originals")
+			}
+		})
+	}
+}
+
+// tree is the contents of every file under the given folders.
+func tree(t *testing.T, dirs ...string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, dir := range dirs {
+		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			data, err := os.ReadFile(p)
+			out[p] = string(data)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out
 }

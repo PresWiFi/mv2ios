@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/preswifi/mv2ios/internal/iosbackup"
 	"github.com/preswifi/mv2ios/internal/testfixture"
 )
 
@@ -137,6 +138,14 @@ func TestEndToEnd(t *testing.T) {
 
 func TestCommandLine(t *testing.T) {
 	run, work := cli(t)
+	// Ask where this OS keeps settings and backups under the program's home
+	// folder. Set only after the build, which needs the real one.
+	t.Setenv("HOME", work)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(work, "config"))
+	config, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, c := range []struct {
 		want string
 		fail bool
@@ -162,7 +171,7 @@ func TestCommandLine(t *testing.T) {
 	}
 
 	// "-h" must only print help, and a broken sign-in can still be removed.
-	session := filepath.Join(work, "config", "mv2ios", "session.json")
+	session := filepath.Join(config, "mv2ios", "session.json")
 	os.MkdirAll(filepath.Dir(session), 0o700)
 	os.WriteFile(session, []byte("not json"), 0o600)
 	run("unpair", "-h")
@@ -176,7 +185,7 @@ func TestCommandLine(t *testing.T) {
 		t.Fatal("unpair left the sign-in behind")
 	}
 
-	if _, err := testfixture.Backup(filepath.Join(work, "iphone-backups")); err != nil {
+	if _, err := testfixture.Backup(iosbackup.DefaultDirs()[0]); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := run("backups"); err != nil || !strings.Contains(out, "Test iPhone 📱") {
