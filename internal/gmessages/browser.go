@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 )
 
 const messagesHost = "messages.google.com"
@@ -56,6 +57,10 @@ type browserCookie struct {
 	Name   string `json:"name"`
 	Value  string `json:"value"`
 	Domain string `json:"domain"`
+}
+
+type browserBotGuard struct {
+	Token string `json:"botguard_token"`
 }
 
 // pickCookies selects the cookies a request to messages.google.com would
@@ -111,9 +116,9 @@ type devTools struct {
 	next int
 }
 
-func (d *devTools) call(ctx context.Context, method string, result any) error {
+func (d *devTools) call(ctx context.Context, method string, params any, result any) error {
 	d.next++
-	req, _ := json.Marshal(map[string]any{"id": d.next, "method": method})
+	req, _ := json.Marshal(map[string]any{"id": d.next, "method": method, "params": params})
 	if err := d.conn.Write(ctx, websocket.MessageText, req); err != nil {
 		return err
 	}
@@ -170,7 +175,7 @@ func (b *browserProcess) stop() {
 // reads its cookies over the DevTools protocol. Google refuses sign-in in a
 // browser that has this protocol switched on, which is why it is only
 // switched on after the user has signed in and closed the window.
-func readProfileCookies(ctx context.Context, browser, profile string) (map[string]string, error) {
+func readProfileCookies(ctx context.Context, browser, profile string) (map[string]string, string, error) {
 	// A stale port file from an earlier launch would point at a dead browser.
 	os.Remove(filepath.Join(profile, "DevToolsActivePort"))
 	b, err := startBrowser(browser,
@@ -182,16 +187,16 @@ func readProfileCookies(ctx context.Context, browser, profile string) (map[strin
 		"about:blank",
 	)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer b.stop()
 	url, err := devToolsURL(ctx, profile)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	conn, _, err := websocket.Dial(ctx, url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("connect to browser: %w", err)
+		return nil, "", fmt.Errorf("connect to browser: %w", err)
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(32 << 20)
@@ -199,25 +204,69 @@ func readProfileCookies(ctx context.Context, browser, profile string) (map[strin
 	var result struct {
 		Cookies []browserCookie `json:"cookies"`
 	}
-	if err := dt.call(ctx, "Storage.getCookies", &result); err != nil {
-		return nil, fmt.Errorf("read cookies from browser: %w", err)
+	if err := dt.call(ctx, "Storage.getCookies", nil, &result); err != nil {
+		return nil, "", fmt.Errorf("read cookies from browser: %w", err)
 	}
-	dt.call(ctx, "Browser.close", nil)
-	return pickCookies(result.Cookies), nil
+	if err := dt.call(ctx, "Page.enable", nil, nil); err != nil {
+		return nil, "", err
+	}
+	if err := dt.call(ctx, "Runtime.enable", nil, nil); err != nil {
+		return nil, "", err
+	}
+	if err := dt.call(ctx, "Page.navigate", map[string]string{"url": CookieURL}, nil); err != nil {
+		return nil, "", fmt.Errorf("open Google Messages in temporary browser: %w", err)
+	}
+	// Wait for the signed-in Messages config page to load before evaluating
+	// the same BotGuard extractor used by the mautrix bridge.
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		var evaluated struct {
+			Result struct {
+				Value string `json:"value"`
+			} `json:"result"`
+		}
+		err := dt.call(ctx, "Runtime.evaluate", map[string]any{
+			"expression":    "location.hostname === 'messages.google.com' && location.pathname === '/web/config'",
+			"returnByValue": true,
+		}, &evaluated)
+		if err == nil && evaluated.Result.Value == "true" {
+			var tokenResult struct {
+				Result struct {
+					Value string `json:"value"`
+				} `json:"result"`
+			}
+			if err := dt.call(ctx, "Runtime.evaluate", map[string]any{
+				"expression":    libgm.BotGuardExtractJS,
+				"awaitPromise":  true,
+				"returnByValue": true,
+			}, &tokenResult); err != nil {
+				return nil, "", fmt.Errorf("generate BotGuard token: %w", err)
+			}
+			dt.call(ctx, "Browser.close", nil, nil)
+			return pickCookies(result.Cookies), tokenResult.Result.Value, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return nil, "", errors.New("Google Messages did not finish loading in the temporary browser")
 }
 
 // BrowserCookies opens an ordinary browser window on Google's sign-in page,
 // waits for the user to sign in and close it, then reads the resulting
-// cookies. The window uses a throwaway profile that is deleted afterwards,
-// so nothing is left signed in.
-func BrowserCookies(ctx context.Context) (map[string]string, error) {
+// cookies and the BotGuard token Google Messages generated for this browser.
+// The window uses a throwaway profile that is deleted afterwards, so nothing
+// is left signed in.
+func BrowserCookies(ctx context.Context) (map[string]string, string, error) {
 	browser, err := findBrowser()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	profile, err := os.MkdirTemp("", "mv2ios-browser-")
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer func() {
 		// The browser can hold files open for a moment after it exits.
@@ -233,22 +282,22 @@ func BrowserCookies(ctx context.Context) (map[string]string, error) {
 		CookieURL,
 	)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	select {
 	case <-window.exited:
 	case <-ctx.Done():
 		window.stop()
-		return nil, ctx.Err()
+		return nil, "", ctx.Err()
 	}
 
-	cookies, err := readProfileCookies(ctx, browser, profile)
+	cookies, botGuardToken, err := readProfileCookies(ctx, browser, profile)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if !hasRequired(cookies) {
-		return nil, errors.New("the window was closed before sign-in finished; " +
+		return nil, "", errors.New("the window was closed before sign-in finished; " +
 			"close it only once the Google Messages page has loaded")
 	}
-	return cookies, nil
+	return cookies, botGuardToken, nil
 }

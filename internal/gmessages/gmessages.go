@@ -516,12 +516,12 @@ func mediaInfo(m *gmproto.MediaContent) (mimeType, ext string) {
 	return mimeType, archive.SafeName(ext)
 }
 
-func (c *Client) openMedia(m *gmproto.MediaContent) (io.ReadCloser, error) {
+func (c *Client) openMedia(ctx context.Context, m *gmproto.MediaContent) (io.ReadCloser, error) {
 	switch {
 	case m.GetMediaID() != "":
-		return c.cli.DownloadMedia(m.GetMediaID(), m.GetDecryptionKey())
+		return c.cli.DownloadMedia(ctx, m.GetMediaID(), m.GetDecryptionKey())
 	case m.GetThumbnailMediaID() != "":
-		return c.cli.DownloadMedia(m.GetThumbnailMediaID(), m.GetThumbnailDecryptionKey())
+		return c.cli.DownloadMedia(ctx, m.GetThumbnailMediaID(), m.GetThumbnailDecryptionKey())
 	case len(m.GetMediaData()) > 0:
 		return io.NopCloser(strings.NewReader(string(m.GetMediaData()))), nil
 	}
@@ -602,7 +602,7 @@ func (c *Client) saveMedia(ctx context.Context, dir, relPath string, m *gmproto.
 		return 0, err
 	}
 	return retry(ctx, func(string, ...any) {}, mediaAttempts, func() (int64, error) {
-		src, err := c.openMedia(m)
+		src, err := c.openMedia(ctx, m)
 		if err != nil {
 			return 0, err
 		}

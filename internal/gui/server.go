@@ -412,13 +412,14 @@ func (s *server) pair(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		var cookies map[string]string
+		var botGuardToken string
 		var err error
 		if req.Method == "paste" {
 			cookies, err = gmessages.ParseCookies(req.Pasted)
 		} else {
 			s.logf("A browser window is opening. Sign in with the Google account used by Google Messages on the phone.")
 			s.logf("When the Google Messages page has loaded, close that window to continue.")
-			cookies, err = gmessages.BrowserCookies(ctx)
+			cookies, botGuardToken, err = gmessages.BrowserCookies(ctx)
 			if err != nil && ctx.Err() == nil {
 				s.broadcast(event{Kind: "paste", Text: err.Error()})
 				return nil, fmt.Errorf("the browser sign-in did not work (%v). Copy the sign-in by hand instead", err)
@@ -428,7 +429,7 @@ func (s *server) pair(w http.ResponseWriter, r *http.Request) {
 			return nil, err
 		}
 		s.logf("Contacting your phone. Keep it unlocked with Google Messages open.")
-		return nil, gmessages.PairGoogle(ctx, s.cfg.SessionPath, cookies, func(emoji string) {
+		return nil, gmessages.PairGoogle(ctx, s.cfg.SessionPath, cookies, botGuardToken, func(emoji string) {
 			s.broadcast(event{Kind: "emoji", Text: emoji})
 		})
 	})

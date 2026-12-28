@@ -63,8 +63,10 @@ func ParseCookies(text string) (map[string]string, error) {
 
 // PairGoogle links this computer to the phone through the Google account
 // both are signed in to. showEmoji is called with the emoji the user must
-// tap in Google Messages on the phone to approve the pairing.
-func PairGoogle(ctx context.Context, sessionPath string, cookies map[string]string, showEmoji func(emoji string)) error {
+// tap in Google Messages on the phone to approve the pairing. botGuardToken
+// is the raw token JSON extracted from the sign-in browser; it can be empty
+// when the cookies were pasted or loaded from a file.
+func PairGoogle(ctx context.Context, sessionPath string, cookies map[string]string, botGuardToken string, showEmoji func(emoji string)) error {
 	auth := libgm.NewAuthData()
 	auth.SetCookies(cookies)
 	cli := libgm.NewClient(auth, nil, logger(), exhttp.ClientSettings{})
@@ -74,7 +76,11 @@ func PairGoogle(ctx context.Context, sessionPath string, cookies map[string]stri
 	if err := cli.FetchConfig(ctx); err != nil {
 		return fmt.Errorf("fetch Google Messages config: %w", err)
 	}
-	emoji, session, err := cli.StartGaiaPairing(ctx, ctx)
+	token, err := libgm.ParseBotGuardToken(botGuardToken)
+	if err != nil {
+		return fmt.Errorf("parse BotGuard token from sign-in: %w", err)
+	}
+	emoji, session, err := cli.StartGaiaPairing(ctx, ctx, token)
 	switch {
 	case errors.Is(err, libgm.ErrNoDevicesFound):
 		return errors.New("Google found no phone for this account: check that Google Messages on the phone is signed in to the same Google account and that RCS chats are turned on")

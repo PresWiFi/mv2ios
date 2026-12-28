@@ -170,6 +170,7 @@ func pairGoogle(ctx context.Context, cookieFile string, paste bool) error {
 	fmt.Printf("The sign-in is saved only on this computer, in %s,\nand \"mv2ios unpair\" deletes it.\n\n", sessionPath())
 
 	var cookies map[string]string
+	var botGuardToken string
 	var err error
 	switch {
 	case cookieFile != "":
@@ -183,7 +184,7 @@ func pairGoogle(ctx context.Context, cookieFile string, paste bool) error {
 		fmt.Println("A browser window is opening. Sign in with the Google account used by")
 		fmt.Println("Google Messages on the phone. When the Google Messages page has loaded,")
 		fmt.Println("CLOSE THE WINDOW to continue.")
-		if cookies, err = gmessages.BrowserCookies(ctx); err != nil && ctx.Err() == nil {
+		if cookies, botGuardToken, err = gmessages.BrowserCookies(ctx); err != nil && ctx.Err() == nil {
 			fmt.Printf("\nThe browser sign-in did not work (%v).\nFalling back to copying the sign-in by hand.\n", err)
 			cookies, err = pastedCookies()
 		}
@@ -192,7 +193,7 @@ func pairGoogle(ctx context.Context, cookieFile string, paste bool) error {
 		return err
 	}
 	fmt.Println("\nContacting your phone. Keep it unlocked with Google Messages open.")
-	return gmessages.PairGoogle(ctx, sessionPath(), cookies, func(emoji string) {
+	return gmessages.PairGoogle(ctx, sessionPath(), cookies, botGuardToken, func(emoji string) {
 		fmt.Printf("\nYour phone is showing three emoji. Tap this one:  %s\n", emoji)
 	})
 }
