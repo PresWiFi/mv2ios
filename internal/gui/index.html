@@ -61,7 +61,7 @@ details.log summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 pre#log { background: var(--log); color: var(--log-text); padding: 12px; border-radius: 8px; max-height: 260px; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; margin: 8px 0 0; }
 footer { color: var(--muted); font-size: 13px; padding-bottom: 32px; }
 footer a { color: inherit; }
-code { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+code { font-family: ui-monospace, Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -76,6 +76,8 @@ code { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
     <b>Before you start:</b> the iPhone backup must <b>not be encrypted</b>, and restoring an unencrypted backup loses saved passwords, Health data and call history.
     The best time to use mv2ios is on a freshly set up iPhone, right after "Move to iOS".
   </div>
+
+  <div class="note hidden" id="insecure"><b>This connection is not encrypted.</b> You are using mv2ios from another computer over plain HTTP, so anyone watching the network can read what this page sends, including a pasted Google sign-in, which gives access to your Google account. Only continue on a network you trust, or do this on the computer running mv2ios.</div>
 
   <!-- 1. Pair -->
   <section class="card" id="c-pair">
@@ -105,6 +107,7 @@ code { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
     </div>
     <div id="paste-box" class="hidden">
       <p id="paste-why" class="err"></p>
+      <p class="err hidden" id="insecure-paste">Warning: pasting here sends your Google sign-in over the network unencrypted.</p>
       <ol class="steps">
         <li>Open a private window (Incognito in Chrome, InPrivate in Edge) and go to<br><code id="cookie-url"></code><br>Sign in with the Google account used by Google Messages on the phone.</li>
         <li>Once the page has loaded, press <b>F12</b>, open the <b>Network</b> tab, and press <b>F5</b>.</li>
@@ -125,6 +128,7 @@ code { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
     <div class="row">
       <label class="check"><input type="checkbox" id="o-refresh"> Fetch the conversation list again</label>
       <label class="check"><input type="checkbox" id="o-previews"> Retry photos saved only as previews</label>
+      <label class="check"><input type="checkbox" id="o-update"> Get new messages in saved conversations</label>
     </div>
     <div class="row"><button class="primary" id="b-export">Download messages</button></div>
     <div id="export-result"></div>
@@ -206,6 +210,7 @@ function render() {
     $("donate").href = $("donate2").href = st.donateURL;
     show("donate", true); show("donate-line", true);
   }
+  show("insecure", st.insecure); show("insecure-paste", st.insecure);
   const busy = job !== "";
   // Pair
   $("c-pair").classList.toggle("done", st.paired);
@@ -253,7 +258,8 @@ function render() {
   $("b-rescan").disabled = busy;
   for (const b of ["b-pair", "b-pair-qr", "b-pair-paste", "b-unpair", "b-paste-go"]) $(b).disabled = busy;
   // Run panel
-  show("b-cancel", busy);
+  // Changes to a backup run to the end; they cannot be stopped partway.
+  show("b-cancel", ["pair", "export", "unpair"].includes(job));
   const titles = { pair: "Linking to your phone…", export: "Downloading messages…", inject: "Working on the backup…", verify: "Checking the backup…", undo: "Undoing…", unpair: "Unlinking…" };
   if (busy) $("run-title").textContent = titles[job] || "Working…";
 }
@@ -276,8 +282,8 @@ function onDone(name, data) {
     let html = summary([[data.Conversations, "conversations saved"], [data.Messages, "messages"], [data.Media, "attachments"], [data.Skipped, "already saved earlier"]]);
     const notes = [];
     if (data.Previews) notes.push(`${data.Previews} attachments were only available as small previews. Tick "Retry photos saved only as previews" and download again to ask for them.`);
-    if (data.MediaFailed) notes.push(`${data.MediaFailed} attachments could not be downloaded; their messages were saved without them.`);
-    if (data.Partial && data.Partial.length) notes.push(`${data.Partial.length} conversations stopped early; their oldest messages may be missing.`);
+    if (data.MediaFailed) notes.push(`${data.MediaFailed} attachments could not be downloaded; their messages were saved without them. Download again to retry them.`);
+    if (data.Partial && data.Partial.length) notes.push(`${data.Partial.length} conversations stopped early; their oldest messages may be missing. Download again to retry them.`);
     if (data.Failed && data.Failed.length) notes.push(`${data.Failed.length} conversations failed and were not saved. Download again to retry them.`);
     $("export-result").innerHTML = html + notes.map(n => `<div class="note">${esc(n)}</div>`).join("");
   }
@@ -286,6 +292,7 @@ function onDone(name, data) {
     let html = summary([[data.Messages, wrote ? "messages added" : "messages to add"], [data.Attachments, "attachments"], [data.Conversations, "conversations"], [data.NewChats, "new threads"], [data.Duplicates, "already on iPhone"]]);
     if (data.Repaired) html += `<div class="note">${data.Repaired} messages from an earlier import showed as blank bubbles and ${wrote ? "were" : "will be"} fixed.</div>`;
     if (data.Moved) html += `<div class="note">${data.Moved} messages from an earlier import were in the wrong chat or had the wrong sender and ${wrote ? "were" : "will be"} moved.</div>`;
+    if (data.Completed) html += `<div class="note">${data.Completed} messages from an earlier import ${wrote ? "were" : "will be"} given attachments they did not have.</div>`;
     if (data.RemovedChats) html += `<div class="note">${data.RemovedChats} group chats from an earlier import ${wrote ? "were" : "will be"} left empty by that and removed.</div>`;
     if (data.MissingAttachments) html += `<div class="note">${data.MissingAttachments} attachments were missing from the download and will be left out.</div>`;
     if (data.SkippedConversations) html += `<div class="note">${data.SkippedConversations} conversations had no messages or no usable phone number and were skipped.</div>`;
@@ -294,7 +301,7 @@ function onDone(name, data) {
       checked = "";
     } else {
       html += "<p>Nothing has been changed yet. Click <b>Add to backup</b> to write these messages into the backup. The original files are saved first so you can undo.</p>";
-      checked = selected;
+      checked = data.Archive === $("archive").value.trim() ? data.Backup : "";
     }
     $("inject-result").innerHTML = html;
   }
@@ -304,13 +311,15 @@ function onDone(name, data) {
       [t.Missing, "missing"], [t.WrongChat, "in the wrong chat"], [t.WrongDirection + t.WrongSender, "wrong sender"],
       [t.BlankBubble, "blank bubbles"], [t.MissingAttachments, "attachments missing"]]);
     for (const a of data.SelfAddresses || []) html += `<div class="note">Treated ${esc(a)} as you.</div>`;
+    const broken = data.ManifestProblems || [];
+    if (broken.length) html += `<div class="note"><b>The backup's file list does not match its files, so do not restore it.</b><br>${broken.slice(0, 20).map(esc).join("<br>")}</div>`;
     const rows = (data.Conversations || []).slice(0, 50);
     if (rows.length) {
       html += '<table class="verify"><tr><th>Conversation</th><th>People</th><th>Expected</th><th>OK</th><th>Missing</th><th>Wrong chat</th><th>Wrong sender</th><th>Other</th></tr>' +
         rows.map(r => `<tr><td>${esc(r.Name || "(conversation " + r.ID + ")")}</td><td>${r.Group ? r.Members + 1 : 2}</td><td>${r.Expected}</td><td>${r.Imported + r.AlreadyThere}</td><td>${r.Missing}</td><td>${r.WrongChat}</td><td>${r.WrongDirection + r.WrongSender}</td><td>${r.BlankBubble + r.MissingAttachments}</td></tr>`).join("") + "</table>";
       if (data.Conversations.length > rows.length) html += `<p>${data.Conversations.length - rows.length} more conversations have problems. Run "mv2ios verify -all -csv report.csv" for the full list.</p>`;
       if (t.WrongChat + t.WrongDirection + t.WrongSender + t.BlankBubble) html += "<p>Click <b>Check what will be added</b>, then <b>Add to backup</b>, to fix messages from an earlier import that are in the wrong place or blank.</p>";
-    } else {
+    } else if (!broken.length) {
       html += '<p class="okmsg"><b>Everything in the download is in this backup as it should be.</b></p>';
     }
     $("inject-result").innerHTML = html;
@@ -350,7 +359,7 @@ async function run(name, path, body) {
   catch (e) { job = ""; $("run-error").textContent = e.message; show("run-error", true); render(); }
 }
 
-$("b-pair").onclick = () => { $("pair-msg").textContent = "A browser window is opening. Sign in, wait for Google Messages to load, then close that window."; run("pair", "/api/pair", { method: "browser" }); };
+$("b-pair").onclick = () => { $("pair-msg").textContent = "A browser window is opening. Sign in, wait for Google Messages to load, then " + st.closeHint + "."; run("pair", "/api/pair", { method: "browser" }); };
 $("b-pair-qr").onclick = () => { $("pair-msg").textContent = "Getting a QR code…"; run("pair", "/api/pair", { method: "qr" }); };
 $("b-pair-paste").onclick = () => { $("paste-why").textContent = ""; show("paste-box", true); render(); };
 $("b-paste-cancel").onclick = () => { show("paste-box", false); render(); };
@@ -362,7 +371,7 @@ $("b-paste-go").onclick = () => {
   run("pair", "/api/pair", { method: "paste", pasted: text });
 };
 $("b-unpair").onclick = () => { if (confirm("Remove this computer from the phone's paired devices and delete the sign-in from this computer?")) run("unpair", "/api/unpair"); };
-$("b-export").onclick = () => run("export", "/api/export", { archive: $("archive").value.trim(), refreshList: $("o-refresh").checked, retryPreviews: $("o-previews").checked });
+$("b-export").onclick = () => run("export", "/api/export", { archive: $("archive").value.trim(), refreshList: $("o-refresh").checked, retryPreviews: $("o-previews").checked, update: $("o-update").checked });
 $("archive").onchange = () => { checked = ""; refresh(); };
 $("b-rescan").onclick = refresh;
 $("b-check").onclick = () => run("inject", "/api/inject", { archive: $("archive").value.trim(), backup: selected, write: false });

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -65,6 +66,8 @@ type Conversation struct {
 	IsGroup      bool          `json:"is_group,omitempty"`
 	Protocol     string        `json:"protocol"`
 	Participants []Participant `json:"participants"`
+	// Partial means the oldest messages may be missing.
+	Partial bool `json:"partial,omitempty"`
 	// Messages are sorted oldest first.
 	Messages []Message `json:"messages"`
 }
@@ -104,12 +107,6 @@ func conversationPath(dir, id string) string {
 	return filepath.Join(dir, "conversations", SafeName(id)+".json")
 }
 
-// HasConversation reports whether a conversation was already fully written.
-func HasConversation(dir, id string) bool {
-	_, err := os.Stat(conversationPath(dir, id))
-	return err == nil
-}
-
 func WriteConversation(dir string, c *Conversation) error {
 	sort.SliceStable(c.Messages, func(i, j int) bool {
 		return c.Messages[i].Timestamp.Before(c.Messages[j].Timestamp)
@@ -131,37 +128,102 @@ func WriteConversation(dir string, c *Conversation) error {
 	return os.Rename(tmp, path)
 }
 
-// HasPreviews reports whether a saved conversation has attachments that were
-// saved only as small previews.
-func HasPreviews(dir, id string) bool {
+// ReadConversation returns a saved conversation.
+func ReadConversation(dir, id string) (*Conversation, error) {
 	data, err := os.ReadFile(conversationPath(dir, id))
 	if err != nil {
-		return false
+		return nil, err
 	}
 	var c Conversation
-	if json.Unmarshal(data, &c) != nil {
-		return false
-	}
+	return &c, json.Unmarshal(data, &c)
+}
+
+func (c *Conversation) anyAttachment(match func(Attachment) bool) bool {
 	for _, m := range c.Messages {
-		for _, a := range m.Attachments {
-			if a.Thumbnail {
-				return true
-			}
+		if slices.ContainsFunc(m.Attachments, match) {
+			return true
 		}
 	}
 	return false
 }
 
+// HasPreviews reports whether some attachments were saved only as previews.
+func (c *Conversation) HasPreviews() bool {
+	return c.anyAttachment(func(a Attachment) bool { return a.Thumbnail })
+}
+
+// Incomplete reports whether a later export should fetch this again: messages
+// may be missing, or an attachment failed to download.
+func (c *Conversation) Incomplete() bool {
+	return c.Partial || c.anyAttachment(func(a Attachment) bool { return a.Path == "" })
+}
+
+func attachmentRank(a Attachment) int {
+	switch {
+	case a.Path == "":
+		return 0
+	case a.Thumbnail:
+		return 1
+	}
+	return 2
+}
+
+// Merge adds to c what an earlier export saved and c lacks, so that a fetch
+// that went worse than the last one never loses anything.
+func (c *Conversation) Merge(old *Conversation) {
+	for _, p := range old.Participants {
+		if _, ok := c.Participant(p.ID); !ok {
+			c.Participants = append(c.Participants, p)
+		}
+	}
+	at := map[string]int{}
+	for i, m := range c.Messages {
+		at[m.ID] = i
+	}
+	overlap := false
+	for _, o := range old.Messages {
+		i, ok := at[o.ID]
+		if !ok {
+			c.Messages = append(c.Messages, o)
+			continue
+		}
+		overlap = true
+		m := &c.Messages[i]
+		if m.Text == "" {
+			m.Text = o.Text
+		}
+		for k, a := range o.Attachments {
+			switch {
+			case k >= len(m.Attachments):
+				m.Attachments = append(m.Attachments, a)
+			case attachmentRank(a) > attachmentRank(m.Attachments[k]):
+				m.Attachments[k] = a
+			}
+		}
+	}
+	// A partial fetch is made whole by a complete earlier one it joins up with.
+	c.Partial = c.Partial && (old.Partial || !overlap)
+}
+
+// ConversationFiles lists the saved conversations in name order. It does not
+// use filepath.Glob, which misreads folder names containing "[".
+func ConversationFiles(dir string) []string {
+	entries, _ := os.ReadDir(filepath.Join(dir, "conversations"))
+	var paths []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			paths = append(paths, filepath.Join(dir, "conversations", e.Name()))
+		}
+	}
+	return paths
+}
+
 // Load reads every conversation in an archive directory.
 func Load(dir string) ([]*Conversation, error) {
-	paths, err := filepath.Glob(filepath.Join(dir, "conversations", "*.json"))
-	if err != nil {
-		return nil, err
-	}
+	paths := ConversationFiles(dir)
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("no conversations found in %s", dir)
 	}
-	sort.Strings(paths)
 	out := make([]*Conversation, 0, len(paths))
 	for _, p := range paths {
 		data, err := os.ReadFile(p)
