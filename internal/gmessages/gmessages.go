@@ -144,6 +144,12 @@ type Client struct {
 	updates    map[string]*gmproto.Message
 	updated    chan struct{}
 	lastUpdate time.Time
+
+	// answerLatency is a moving average of how long the phone takes to
+	// answer a conversation-list request. Skip-search probes are bounded by
+	// probeTimeout, which adapts to it: a phone that answers in a second or
+	// two should not make every probe wait the full page timeout.
+	answerLatency time.Duration
 }
 
 // phone is what an export asks of the paired phone.
@@ -315,12 +321,42 @@ func isUnanswered(err error) bool {
 // not send very slow.
 const listTimeout = 15 * time.Second
 
+// probeTimeout bounds a single skip-search probe. The phone answers ordinary
+// list requests in a second or two, so a probe should not have to wait the
+// full page timeout before being taken for a refusal; the bound adapts to the
+// phone's observed latency so a genuinely slow phone is never misread.
+func (c *Client) probeTimeout() time.Duration {
+	t := 2 * c.answerLatency
+	if t < 5*time.Second {
+		t = 5 * time.Second
+	}
+	if t > listTimeout {
+		t = listTimeout
+	}
+	return t
+}
+
 func (c *Client) listQuick(ctx context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
-	quick, cancel := context.WithTimeout(ctx, listTimeout)
+	return c.listQuickIn(ctx, req, listTimeout)
+}
+
+func (c *Client) listQuickIn(ctx context.Context, req *gmproto.ListConversationsRequest, timeout time.Duration) (*gmproto.ListConversationsResponse, error) {
+	quick, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	start := time.Now()
 	resp, err := c.api.ListConversations(quick, req)
+	if err == nil {
+		// One smooth average: the phone's typical answer time. Zero is the
+		// "no data yet" marker, so guard the first sample.
+		elapsed := time.Since(start)
+		if c.answerLatency == 0 {
+			c.answerLatency = elapsed
+		} else {
+			c.answerLatency = (c.answerLatency + elapsed) / 2
+		}
+	}
 	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		return nil, fmt.Errorf("%w in %s", libgm.ErrPhoneNotResponding, listTimeout)
+		return nil, fmt.Errorf("%w in %s", libgm.ErrPhoneNotResponding, timeout)
 	}
 	return resp, err
 }
@@ -358,6 +394,19 @@ var ErrListIncomplete = errors.New("the phone stopped sending the conversation l
 // page goes unanswered, to step up to the conversation that caused it.
 const singleSteps = 25
 
+// windowWidth formats how far apart the two ends of a skip-search window are,
+// for the progress line printed while the search narrows it.
+func windowWidth(d time.Duration) string {
+	switch {
+	case d >= 48*time.Hour:
+		return fmt.Sprintf("%.1f days", d.Hours()/24)
+	case d >= 2*time.Hour:
+		return fmt.Sprintf("%.1f hours", d.Hours())
+	default:
+		return fmt.Sprintf("%.0f minutes", d.Minutes())
+	}
+}
+
 // skipUnsendable finds the next conversation the phone will send after one
 // it will not. A request whose page would include certain conversations is
 // never answered, even when that conversation is the only one asked for, so
@@ -367,11 +416,11 @@ const singleSteps = 25
 // time range in which the skipped conversation was last active.
 func (c *Client) skipUnsendable(ctx context.Context, logf func(string, ...any), folder gmproto.ListConversationsRequest_Folder, cursor *gmproto.Cursor, known *gmproto.ListConversationsRequest) (resp *gmproto.ListConversationsResponse, from, to time.Time, err error) {
 	probe := func(before int64) (*gmproto.ListConversationsResponse, error) {
-		r, err := c.listQuick(ctx, &gmproto.ListConversationsRequest{
+		r, err := c.listQuickIn(ctx, &gmproto.ListConversationsRequest{
 			Count:  1,
 			Folder: folder,
 			Cursor: &gmproto.Cursor{LastItemID: cursor.GetLastItemID(), LastItemTimestamp: before},
-		})
+		}, c.probeTimeout())
 		if err != nil && isUnanswered(err) && ctx.Err() == nil {
 			if aliveErr := c.stillAnswering(ctx, known); aliveErr != nil {
 				return nil, aliveErr
@@ -402,7 +451,12 @@ func (c *Client) skipUnsendable(ctx context.Context, logf func(string, ...any), 
 		return nil, from, to, errNothingOlder
 	}
 	// Narrow the gap to a minute so that only the one conversation is skipped.
-	for hi-lo > minute {
+	// Print where we are every few probes: the search can look frozen.
+	for i := 0; hi-lo > minute; i++ {
+		if i > 0 && i%4 == 0 {
+			logf("  Still searching past %s: the window is %s wide.",
+				time.UnixMilli(hi).Format("2 Jan 15:04"), windowWidth(time.Duration(hi-lo)*time.Millisecond))
+		}
 		mid := lo + (hi-lo)/2
 		r, err := probe(mid)
 		switch {
