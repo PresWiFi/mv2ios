@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 )
 
@@ -138,15 +140,47 @@ func hasRequired(cookies map[string]string) bool {
 	return true
 }
 
-// devToolsURL waits for the browser to report where its DevTools endpoint is.
-func devToolsURL(ctx context.Context, profile string) (string, error) {
+// devToolsURL waits for the browser to report where its DevTools endpoint
+// is, and returns the port and the WS path of the browser target.
+func devToolsURL(ctx context.Context, profile string) (port, path string, err error) {
 	portFile := filepath.Join(profile, "DevToolsActivePort")
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		// The file holds the port on the first line and the path on the second.
 		if data, err := os.ReadFile(portFile); err == nil {
 			if lines := strings.Fields(string(data)); len(lines) == 2 {
-				return "ws://127.0.0.1:" + lines[0] + lines[1], nil
+				return lines[0], lines[1], nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return "", "", errors.New("the browser started but did not open its control channel")
+}
+
+// pageSocketURL finds the WebSocket of a page target over the browser's HTTP
+// DevTools endpoint. Page.* and Runtime.* commands only exist on a page
+// target, not on the browser target.
+func pageSocketURL(ctx context.Context, port string) (string, error) {
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get("http://127.0.0.1:" + port + "/json/list")
+		if err == nil {
+			var targets []struct {
+				Type                 string `json:"type"`
+				WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+			}
+			decErr := json.NewDecoder(resp.Body).Decode(&targets)
+			resp.Body.Close()
+			if decErr == nil {
+				for _, t := range targets {
+					if t.Type == "page" && t.WebSocketDebuggerURL != "" {
+						return t.WebSocketDebuggerURL, nil
+					}
+				}
 			}
 		}
 		select {
@@ -155,7 +189,7 @@ func devToolsURL(ctx context.Context, profile string) (string, error) {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
-	return "", errors.New("the browser started but did not open its control channel")
+	return "", errors.New("the browser has no page target to attach to")
 }
 
 type devTools struct {
@@ -218,15 +252,17 @@ func (b *browserProcess) stop() {
 	<-b.exited
 }
 
-// readProfileCookies starts the browser hidden on an existing profile and
-// reads its cookies over the DevTools protocol. Google refuses sign-in in a
-// browser that has this protocol switched on, which is why it is only
-// switched on after the user has signed in and closed the window.
+// readProfileCookies relaunches the browser on an existing profile and
+// reads its cookies and BotGuard token over the DevTools protocol. Google
+// refuses sign-in in a browser that has this protocol switched on, which is
+// why it is only switched on after the user has signed in and closed the
+// window. The window is shown rather than hidden: Google's anti-bot service
+// rejects attestations minted by a headless browser, so the token has to
+// come from a real browser fingerprint.
 func readProfileCookies(ctx context.Context, browser, profile string) (map[string]string, string, error) {
 	// A stale port file from an earlier launch would point at a dead browser.
 	os.Remove(filepath.Join(profile, "DevToolsActivePort"))
 	b, err := startBrowser(browser,
-		"--headless=new",
 		"--remote-debugging-port=0",
 		"--user-data-dir="+profile,
 		"--no-first-run",
@@ -237,23 +273,39 @@ func readProfileCookies(ctx context.Context, browser, profile string) (map[strin
 		return nil, "", err
 	}
 	defer b.stop()
-	url, err := devToolsURL(ctx, profile)
+	port, browserPath, err := devToolsURL(ctx, profile)
 	if err != nil {
 		return nil, "", err
 	}
-	conn, _, err := websocket.Dial(ctx, url, nil)
+
+	// The browser target carries Storage.* and Browser.*; page targets carry
+	// Page.* and Runtime.*. Cookies must be read from the browser target, and
+	// the BotGuard extraction needs the page the sign-in landed on.
+	browserConn, _, err := websocket.Dial(ctx, "ws://127.0.0.1:"+port+browserPath, nil)
 	if err != nil {
 		return nil, "", fmt.Errorf("connect to browser: %w", err)
 	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(32 << 20)
-	dt := &devTools{conn: conn}
+	defer browserConn.CloseNow()
+	browserConn.SetReadLimit(32 << 20)
+	bdt := &devTools{conn: browserConn}
 	var result struct {
 		Cookies []browserCookie `json:"cookies"`
 	}
-	if err := dt.call(ctx, "Storage.getCookies", nil, &result); err != nil {
+	if err := bdt.call(ctx, "Storage.getCookies", nil, &result); err != nil {
 		return nil, "", fmt.Errorf("read cookies from browser: %w", err)
 	}
+
+	pageURL, err := pageSocketURL(ctx, port)
+	if err != nil {
+		return nil, "", err
+	}
+	pageConn, _, err := websocket.Dial(ctx, pageURL, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("connect to browser page: %w", err)
+	}
+	defer pageConn.CloseNow()
+	pageConn.SetReadLimit(32 << 20)
+	dt := &devTools{conn: pageConn}
 	if err := dt.call(ctx, "Page.enable", nil, nil); err != nil {
 		return nil, "", err
 	}
@@ -269,17 +321,19 @@ func readProfileCookies(ctx context.Context, browser, profile string) (map[strin
 	for time.Now().Before(deadline) {
 		var evaluated struct {
 			Result struct {
-				Value string `json:"value"`
+				Value bool `json:"value"`
 			} `json:"result"`
 		}
 		err := dt.call(ctx, "Runtime.evaluate", map[string]any{
 			"expression":    "location.hostname === 'messages.google.com' && location.pathname === '/web/config'",
 			"returnByValue": true,
 		}, &evaluated)
-		if err == nil && evaluated.Result.Value == "true" {
+		if err == nil && evaluated.Result.Value {
 			var tokenResult struct {
 				Result struct {
-					Value string `json:"value"`
+					Value struct {
+						BotguardToken string `json:"botguard_token"`
+					} `json:"value"`
 				} `json:"result"`
 			}
 			if err := dt.call(ctx, "Runtime.evaluate", map[string]any{
@@ -289,8 +343,14 @@ func readProfileCookies(ctx context.Context, browser, profile string) (map[strin
 			}, &tokenResult); err != nil {
 				return nil, "", fmt.Errorf("generate BotGuard token: %w", err)
 			}
-			dt.call(ctx, "Browser.close", nil, nil)
-			return pickCookies(result.Cookies), tokenResult.Result.Value, nil
+			if tokenResult.Result.Value.BotguardToken == "" {
+				return nil, "", errors.New("Google did not provide a BotGuard token for this browser")
+			}
+			if l := logger(); l.GetLevel() == zerolog.DebugLevel {
+				l.Debug().Int("bytes", len(tokenResult.Result.Value.BotguardToken)).Msg("extracted BotGuard token")
+			}
+			bdt.call(ctx, "Browser.close", nil, nil)
+			return pickCookies(result.Cookies), tokenResult.Result.Value.BotguardToken, nil
 		}
 		select {
 		case <-ctx.Done():

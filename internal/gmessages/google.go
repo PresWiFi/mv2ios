@@ -9,7 +9,10 @@ import (
 	"strings"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/util/exhttp"
+
+	"github.com/rs/zerolog"
 )
 
 // CookieURL is the page to be signed in to when copying cookies.
@@ -80,6 +83,9 @@ func PairGoogle(ctx context.Context, sessionPath string, cookies map[string]stri
 	if err != nil {
 		return fmt.Errorf("parse BotGuard token from sign-in: %w", err)
 	}
+	if l := logger(); l.GetLevel() == zerolog.DebugLevel {
+		l.Debug().Bool("botguard", token != nil).Msg("starting gaia pairing")
+	}
 	emoji, session, err := cli.StartGaiaPairing(ctx, ctx, token)
 	switch {
 	case errors.Is(err, libgm.ErrNoDevicesFound):
@@ -87,6 +93,12 @@ func PairGoogle(ctx context.Context, sessionPath string, cookies map[string]stri
 	case errors.Is(err, libgm.ErrPairingInitTimeout):
 		return errors.New("the phone did not respond: unlock it, open Google Messages, and try again")
 	case err != nil:
+		if errors.Is(err, events.ErrAttestationRequired) {
+			return errors.New("Google asked for an extra security check that this computer cannot complete (the BotGuard attestation was rejected). Try again in a few minutes, or pair from a normal browser profile on this computer.")
+		}
+		if errors.Is(err, events.ErrCallerNoPermission) {
+			return errors.New("Google didn't allow this account to pair with Google Messages for Web. This can happen with Google Workspace and supervised accounts, so try signing in with a personal Google account instead.")
+		}
 		return fmt.Errorf("start pairing (the cookies may be expired or from the wrong account): %w", err)
 	}
 	showEmoji(emoji)
